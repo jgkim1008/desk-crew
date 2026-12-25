@@ -6,6 +6,20 @@ Claude에게 묻거나 일을 맡기는 개인용 앱입니다. 질문에는 바
 
 push, 배포, SQL 실행, Jira 수정은 하지 않습니다.
 
+## 설치
+
+1. **[데스크 크루 받기](https://github.com/jgkim1008/desk-crew/releases/latest/download/desk-crew.dmg)**를 누릅니다.
+2. 받은 `desk-crew.dmg`를 열고, **데스크 크루**를 옆의 **Applications** 폴더로 끌어다 놓습니다.
+3. 응용 프로그램 폴더에서 **데스크 크루**를 엽니다.
+
+**처음 열 때 막히면** 안내 창을 닫고 **시스템 설정 → 개인정보 보호 및 보안**에서 아래쪽의 **그래도 열기**를 누릅니다. 아직 Apple의 확인(공증)을 받지 않은 앱이라 나오는 안내이고, 한 번만 하면 됩니다.
+
+**필요한 것**
+- Apple 칩(M1 이상) Mac, macOS 14 이상. Intel Mac과 Windows에서는 쓸 수 없습니다.
+- [Claude Code](https://code.claude.com/docs/ko/quickstart) 설치와 로그인. 데스크 크루는 내 Claude 계정으로 일합니다.
+
+아래는 코드로 직접 실행하는 방법입니다. 위 방법으로 설치했다면 "Jira 연결"부터 보세요.
+
 ## 준비물
 
 | 항목 | 확인 방법 |
