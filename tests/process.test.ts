@@ -66,7 +66,10 @@ test('샌드박스는 외부 네트워크와 작업 폴더 밖 쓰기, 비밀 �
   const { port } = app.address() as AddressInfo;
   mkdirSync(join(workspace, 'repo'));
   writeFileSync(join(workspace, 'repo/.git'), 'link');
-  const profile = sandboxProfile({ workspace, dataDir, ports: [port] });
+  const hidden = join(cwd, '숨긴 폴더');
+  mkdirSync(hidden);
+  writeFileSync(join(hidden, 'key.txt'), 'secret');
+  const profile = sandboxProfile({ workspace, dataDir, ports: [port], privateFolders: [realpathSync(hidden)] });
   const inside = (script: string) =>
     runProcess({
       command: '/usr/bin/sandbox-exec',
@@ -78,6 +81,7 @@ test('샌드박스는 외부 네트워크와 작업 폴더 밖 쓰기, 비밀 �
   assert.equal((await inside('echo ok > inside.txt')).code, 0);
   assert.equal(readFileSync(join(workspace, 'inside.txt'), 'utf8'), 'ok\n');
   assert.notEqual((await inside(`cat "${dataDir}/settings.json"`)).code, 0);
+  assert.notEqual((await inside(`cat "${hidden}/key.txt"`)).code, 0, '설정에 적은 폴더');
   assert.notEqual((await inside(`touch "${homedir()}/.ap-sandbox-test"`)).code, 0);
   assert.equal(existsSync(join(homedir(), '.ap-sandbox-test')), false);
   assert.notEqual((await inside('/usr/bin/curl -s -m 5 http://1.1.1.1')).code, 0);

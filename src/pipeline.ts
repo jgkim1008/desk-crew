@@ -5,6 +5,7 @@ import { callClaude, EDIT_TOOLS, READ_TOOLS } from './claude.ts';
 import type { ClaudeCall, FailureReason, Permission, UsageLimit } from './claude.ts';
 import { COMMAND_TOOLS, FREE_TOOLS, listCommands, MAX_ASK, screen } from './commands.ts';
 import type { Command, ToolRequest } from './commands.ts';
+import { expandHome } from './config.ts';
 import * as folders from './folder.ts';
 import * as folderPrompts from './folder-prompts.ts';
 import * as git from './git.ts';
@@ -689,6 +690,7 @@ export class Pipeline {
       dataDir: this.options.dataDir,
       env: this.options.env,
       ports: this.options.ports,
+      privateFolders: this.options.settings.privateFolders.map(expandHome),
       timeoutMs: this.options.settings.timeouts.commandMinutes * 60_000,
       signal,
       onStart: (active) => {

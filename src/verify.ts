@@ -11,6 +11,7 @@ export interface CommandContext {
   env: Record<string, string>;
   timeoutMs: number;
   ports?: number[];
+  privateFolders?: string[];
   signal?: AbortSignal;
   onStart?: (active: Omit<ActiveProcess, 'label'>) => void;
 }
@@ -50,12 +51,12 @@ export async function runCommand(
   options: { network?: boolean; files?: string[] } = {},
 ): Promise<CommandResult> {
   const script = options.files ? `${command} "$@"` : command;
-  const { workspace, dataDir, ports } = context;
+  const { workspace, dataDir, ports, privateFolders } = context;
   const result = await runProcess({
     command: '/usr/bin/sandbox-exec',
     args: [
       '-p',
-      sandboxProfile({ workspace, dataDir, ports, network: options.network }),
+      sandboxProfile({ workspace, dataDir, ports, privateFolders, network: options.network }),
       ...['/bin/bash', '-c', script, 'bash', ...(options.files ?? [])],
     ],
     cwd: worktree,

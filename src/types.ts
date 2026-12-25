@@ -281,4 +281,6 @@ export interface Settings {
   recentFolders: string[];
   /** 폴더 작업에서 Claude가 읽지 못하게 막을 파일. `/`로 시작하면 전체 경로로 본다 */
   privateFiles: string[];
+  /** 준비·검증 명령이 읽지 못하게 막을 폴더. `~/`로 시작할 수 있다 */
+  privateFolders: string[];
 }

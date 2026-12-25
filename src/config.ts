@@ -21,6 +21,7 @@ export const DEFAULT_SETTINGS: Settings = {
   folder: '',
   recentFolders: [],
   privateFiles: [],
+  privateFolders: [],
 };
 
 export function expandHome(path: string): string {

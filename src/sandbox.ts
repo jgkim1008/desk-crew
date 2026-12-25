@@ -19,6 +19,8 @@ export interface SandboxOptions {
   ports?: number[];
   /** 의존성을 받는 준비 명령만 외부 네트워크를 쓴다 */
   network?: boolean;
+  /** 기본으로 막는 곳 외에 더 막을 폴더의 전체 경로 */
+  privateFolders?: string[];
   home?: string;
 }
 
@@ -26,7 +28,7 @@ export interface SandboxOptions {
  * 준비·검증 명령용 샌드박스 규칙. 뒤에 적은 규칙이 앞의 규칙을 이긴다.
  * Claude가 방금 쓴 코드를 사용자 권한으로 실행하므로 외부 네트워크, 비밀 파일, 작업 폴더 밖 쓰기를 막는다.
  */
-export function sandboxProfile({ workspace, dataDir, ports = [], network = false, home = homedir() }: SandboxOptions): string {
+export function sandboxProfile({ workspace, dataDir, ports = [], network = false, privateFolders = [], home = homedir() }: SandboxOptions): string {
   const secrets = ['.ssh', '.aws', '.gnupg', '.claude', '.config/gh', '.docker', 'Library/Keychains'];
   const secretFiles = ['.zshrc', '.zprofile', '.zshenv', '.bash_profile', '.netrc', '.npmrc', '.claude.json', '.git-credentials'];
   const caches = ['.gradle', '.m2', '.cache', '.local/share/pnpm', '.local/state/pnpm', 'Library/Caches', 'Library/pnpm'];
@@ -48,7 +50,7 @@ export function sandboxProfile({ workspace, dataDir, ports = [], network = false
     `(deny process-exec ${escapes.map((path) => `(literal ${quote(path)})`).join(' ')})`,
     '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.coreservices.launchservicesd"))',
     '(deny appleevent-send)',
-    `(deny file-read* ${secrets.map((path) => `(subpath ${quote(join(home, path))})`).join(' ')})`,
+    `(deny file-read* ${[...secrets.map((path) => join(home, path)), ...privateFolders].map((path) => `(subpath ${quote(path)})`).join(' ')})`,
     `(deny file-read* ${secretFiles.map((path) => `(literal ${quote(join(home, path))})`).join(' ')})`,
     `(deny file-read* (literal ${quote(join(dataDir, 'settings.json'))}) (subpath ${quote(join(dataDir, 'runs'))}))`,
     `(deny file-read* (regex #"^${work}/(.*/)?[^/]*\\.env(\\.[^/]*)?$") (regex #"^${work}/(.*/)?application-[^/]*(prod|real)[^/]*$"))`,
