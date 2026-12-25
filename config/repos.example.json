@@ -1,0 +1,13 @@
+[
+  {
+    "id": "my-web",
+    "path": "~/projects/my-web",
+    "trunk": "main",
+    "description": "쇼핑몰 PC 웹 (Next.js)",
+    "hints": ["PC", "화면"],
+    "prepare": ["pnpm install --frozen-lockfile"],
+    "verify": ["pnpm lint", "pnpm test"],
+    "format": ["pnpm exec prettier --write --ignore-unknown"],
+    "commitStyle": "제목은 티켓 번호로 시작한다."
+  }
+]

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>데스크 크루</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <p id="lost" role="alert" hidden>앱과 연결이 끊겼습니다. 터미널에서 실행 중인지 확인해 주세요. 다시 켜지면 자동으로 이어집니다.</p>
+    <header id="topbar">
+      <div class="brand">
+        <h1>데스크 크루</h1>
+        <p>하네스 기반 업무 자동화</p>
+      </div>
+      <span id="demo" class="tag" hidden>연습 모드</span>
+      <nav aria-label="설정">
+        <button id="agents" type="button">에이전트 설정</button>
+        <button id="theme" type="button">테마</button>
+        <button id="characters" type="button">캐릭터 바꾸기</button>
+        <button id="installer" type="button">설치 파일</button>
+        <button id="connections" type="button"><span class="dot"></span><span id="jira-state">Jira 연결</span></button>
+      </nav>
+    </header>
+    <aside id="sidebar" aria-label="대화와 티켓 목록">
+      <button id="new" type="button">새 대화</button>
+      <div class="tabs">
+        <button id="tab-talks" type="button">대화</button>
+        <button id="tab-tickets" type="button">내 티켓</button>
+      </div>
+      <div class="row">
+        <input id="filter" type="search" />
+        <button id="refresh" class="quiet" type="button">새로고침</button>
+      </div>
+      <div id="list"></div>
+      <footer id="limits"></footer>
+    </aside>
+    <main>
+      <div id="stage" role="group" aria-label="일하는 캐릭터들"></div>
+      <section id="desk" aria-label="대화">
+        <header id="desk-head">
+          <h2 id="title"></h2>
+          <span id="status" class="status" hidden></span>
+          <button id="fold" type="button"></button>
+        </header>
+        <div id="talk">
+          <div id="thread">
+            <div id="past"></div>
+            <div id="detail"></div>
+            <div id="later"></div>
+          </div>
+          <form id="ask">
+            <div id="commands" role="listbox" aria-label="쓸 수 있는 명령어" hidden></div>
+            <textarea id="request" rows="1" aria-label="할 말" role="combobox" aria-controls="commands" aria-expanded="false" aria-autocomplete="list"></textarea>
+            <div class="row">
+              <button id="folder" type="button" class="folder-pick"></button>
+              <div id="hints"></div>
+              <button type="submit" class="primary">보내기</button>
+            </div>
+          </form>
+        </div>
+        <aside id="side" aria-label="연관된 Jira와 기록">
+          <h2>연관된 Jira</h2>
+          <div id="jira"></div>
+          <details id="feed">
+            <summary>지금까지 한 일</summary>
+            <ol id="activities"></ol>
+          </details>
+          <div id="about"></div>
+        </aside>
+      </section>
+    </main>
+    <dialog id="dialog"></dialog>
+    <div id="toast" popover="manual" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
