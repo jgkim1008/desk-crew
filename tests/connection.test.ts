@@ -65,7 +65,10 @@ test('에이전트마다 고른 모델과 노력을 저장하고 바로 적용�
   assert.deepEqual([live.settings.models.plan, live.settings.efforts.plan, live.settings.models.review], ['opus', 'xhigh', 'sonnet']);
   assert.equal(loadSettings(dataDir).efforts.plan, 'xhigh');
   assert.equal(DEFAULT_SETTINGS.models.plan, 'sonnet');
-  for (const [stage, model, effort] of [['verify', 'opus', ''], ['plan', '--mcp-config', ''], ['plan', 'opus', 'ultra']]) {
+  connection.choose('review', 'gemini:flash-lite', 'high');
+  connection.choose('review', 'codex:gpt-6-luna', 'high');
+  assert.equal(loadSettings(dataDir).models.review, 'codex:gpt-6-luna');
+  for (const [stage, model, effort] of [['verify', 'opus', ''], ['plan', '--mcp-config', ''], ['plan', 'opus', 'ultra'], ['implement', 'codex', ''], ['implement', 'gemini', ''], ['analyze', 'gemini:pro', ''], ['plan', 'codex:gpt-6-luna', '']]) {
     assert.throws(() => connection.choose(stage, model, effort));
   }
 });

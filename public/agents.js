@@ -22,7 +22,28 @@ const MODELS = FAMILIES.map(([alias, name, about, versions]) => [`${name} (${abo
   { [alias]: `${name} 자동`, ...Object.fromEntries(versions.map((version) => [`claude-${alias}-${version.replace('.', '-')}`, `${name} ${version}`])) }]);
 const MODEL_NAMES = Object.assign({}, ...MODELS.map(([, models]) => models));
 const EFFORTS = { '': '기본값', low: '낮음', medium: '보통', high: '높음', xhigh: '매우 높음', max: '최대' };
-const shortName = (model) => MODEL_NAMES[model] ?? model;
+/** 파일을 고치지 않는 리뷰에만 맡길 수 있는 다른 회사의 AI. Codex의 모델은 자주 바뀌어 이 Mac의 Codex가 알려준 것만 보여준다. */
+const OTHERS = {
+  codex: {
+    name: 'Codex', company: 'OpenAI', account: 'Codex에 로그인한 계정',
+    models: (status) => status?.models ?? [],
+    setup: ({ installed }) => `터미널에서 ${installed ? '' : 'npm install -g @openai/codex로 설치하고 '}codex login으로 로그인한 뒤 이 창을 다시 열어 주세요.`,
+  },
+  gemini: {
+    name: 'Gemini', company: 'Google', account: 'Gemini API 키의 계정',
+    models: () => [{ id: 'gemini:pro', name: 'Pro' }, { id: 'gemini:flash', name: 'Flash' }, { id: 'gemini:flash-lite', name: 'Flash Lite' }],
+    setup: ({ installed, unsupported }) => `${unsupported ? '지금 방식으로 설치한 Gemini CLI는 쓸 수 없습니다. ' : ''}${installed && !unsupported ? '' : '터미널에서 brew install gemini-cli로 설치하고, '}aistudio.google.com에서 만든 API 키를 ~/.zshrc 파일에 GEMINI_API_KEY로 적은 뒤 이 창을 다시 열어 주세요.`,
+    warning: '무료 API 키로 보낸 내용은 Google이 제품 개선에 쓰고 사람이 읽을 수도 있습니다. 회사 코드라면 결제를 연결한 유료 키만 쓰세요.',
+    noEffort: true,
+  },
+};
+const otherOf = (model) => Object.keys(OTHERS).find((id) => model === id || model.startsWith(`${id}:`));
+const otherModels = (id, data) => ({ [id]: `${OTHERS[id].name} 자동`, ...Object.fromEntries(OTHERS[id].models(data.others?.[id]).map((model) => [model.id, `${OTHERS[id].name} ${model.name}`])) });
+const shortName = (model, data) => {
+  const other = otherOf(model);
+  return MODEL_NAMES[model] ?? (other ? otherModels(other, data)[model] ?? model.replace(`${other}:`, `${OTHERS[other].name} `) : model);
+};
+const effortName = (model, effort) => (OTHERS[otherOf(model)]?.noEffort || !effort ? '' : ` · ${EFFORTS[effort] ?? effort}`);
 
 /** 저장하지 않은 지침. 탭을 옮기거나 창을 닫았다 열어도 남긴다 */
 const drafts = new Map();
@@ -30,10 +51,16 @@ const drafts = new Map();
 /** 모델과 노력을 고르는 칸. 고르면 바로 저장한다. */
 function choices(id, data, onSaved) {
   const saved = { model: data.models[id], effort: data.efforts[id] };
+  // 다시 켜기 전의 앱은 다른 회사의 AI를 모른다.
+  const others = id === 'review' ? data.others ?? {} : {};
+  const ready = Object.keys(others).filter((other) => OTHERS[other] && others[other].ready);
+  const models = [...MODELS, ...ready.map((other) => [`${OTHERS[other].name} (${OTHERS[other].company})`, otherModels(other, data)])];
+  const names = Object.assign({}, ...models.map(([, group]) => group));
+  const chosen = otherOf(saved.model);
   const option = ([value, text], current) => h('option', { value, selected: value === current }, text);
   const pick = (label, name, names, groups) => {
     // 설정 파일에 직접 적은 모델 이름도 그대로 고를 수 있게 둔다.
-    const custom = Object.hasOwn(names, saved[name]) ? [] : [[saved[name], saved[name]]];
+    const custom = Object.hasOwn(names, saved[name]) ? [] : [[saved[name], name === 'model' ? shortName(saved[name], data) : saved[name]]];
     const select = h('select', { 'data-choice': name, onchange: async () => {
       select.disabled = true;
       try {
@@ -49,9 +76,19 @@ function choices(id, data, onSaved) {
     return h('label', { class: 'field' }, h('strong', {}, label), select);
   };
   return [
-    h('div', { class: 'choices' }, pick('모델', 'model', MODEL_NAMES, MODELS), pick('노력', 'effort', EFFORTS)),
-    h('p', { class: 'muted' }, '"자동"은 이 Mac에 설치된 Claude Code가 버전을 정합니다. 가장 새 버전과 다를 수 있으니, 꼭 쓰고 싶은 버전이 있으면 직접 고르세요.'),
-    h('p', { class: 'muted' }, '노력이 높을수록 더 오래 생각해 꼼꼼해지지만, 느려지고 Claude 사용량이 늘어납니다. 기본값은 Claude Code가 모델에 맞춰 정합니다.'),
+    h('div', { class: 'choices' }, pick('모델', 'model', names, models), pick('노력', 'effort', EFFORTS)),
+    ...(chosen ? [
+      others[chosen] && !others[chosen].ready && h('p', { class: 'problem' }, `지금은 ${OTHERS[chosen].name}를 쓸 수 없습니다. ${OTHERS[chosen].setup(others[chosen])}`),
+      OTHERS[chosen].warning && h('p', { class: 'problem' }, OTHERS[chosen].warning),
+      h('p', { class: 'muted' }, `바뀐 코드와 티켓 내용, 검토하며 읽은 작업 폴더의 다른 파일이 ${OTHERS[chosen].company}로 전송됩니다. 사용량은 ${OTHERS[chosen].account}에서 나갑니다.`),
+      h('p', { class: 'muted' }, OTHERS[chosen].noEffort ? `${OTHERS[chosen].name}는 노력을 스스로 정합니다. 여기서 고른 노력은 쓰이지 않습니다.` : '노력이 높을수록 더 오래 생각해 꼼꼼해지지만, 느려지고 사용량이 늘어납니다.'),
+    ] : [
+      h('p', { class: 'muted' }, '"자동"은 이 Mac에 설치된 Claude Code가 버전을 정합니다. 가장 새 버전과 다를 수 있으니, 꼭 쓰고 싶은 버전이 있으면 직접 고르세요.'),
+      h('p', { class: 'muted' }, '노력이 높을수록 더 오래 생각해 꼼꼼해지지만, 느려지고 Claude 사용량이 늘어납니다. 기본값은 Claude Code가 모델에 맞춰 정합니다.'),
+      ready.length > 0 && h('p', { class: 'muted' }, `모델에서 ${ready.map((other) => OTHERS[other].name).join('나 ')}를 고르면 다른 회사의 AI가 검토합니다. 바뀐 코드와 티켓 내용, 검토하며 읽은 작업 폴더의 다른 파일이 그 회사로 전송되니, 회사 코드라면 보내도 되는지 먼저 확인하세요.`),
+      ...Object.keys(others).filter((other) => OTHERS[other] && !others[other].ready).map((other) =>
+        h('p', { class: 'muted' }, `${OTHERS[other].name}(${OTHERS[other].company})에게도 리뷰를 맡길 수 있습니다. ${OTHERS[other].setup(others[other])}`)),
+    ]).filter(Boolean),
   ];
 }
 
@@ -118,7 +155,8 @@ function content(id, data, onDone) {
 export async function openAgents(first = 'analyze', demo = false) {
   let data;
   try {
-    data = await api('agents');
+    const [agents, others] = await Promise.all([api('agents'), api('reviewers').catch(() => undefined)]);
+    data = { ...agents, others };
   } catch (error) {
     toast(error.message);
     return;
@@ -131,7 +169,7 @@ export async function openAgents(first = 'analyze', demo = false) {
       h('div', { class: 'row' }, h('h2', {}, '에이전트 설정'), h('button', { type: 'button', onclick: () => dialog.close() }, '닫기')),
       h('nav', { class: 'agent-tabs', 'aria-label': '에이전트' }, AGENTS.map((agent) =>
         h('button', { type: 'button', 'aria-current': agent === id ? 'true' : undefined, onclick: () => { draw(agent); dialog.querySelector('[aria-current]').focus(); } }, portrait(agent), ROLES[agent].name,
-          h('span', { class: 'muted' }, data.models[agent] ? [shortName(data.models[agent]), data.efforts[agent] && ` · ${EFFORTS[data.efforts[agent]] ?? data.efforts[agent]}`] : '앱이 직접')))),
+          h('span', { class: 'muted' }, data.models[agent] ? [shortName(data.models[agent], data), effortName(data.models[agent], data.efforts[agent])] : '앱이 직접')))),
       h('div', { class: 'agent-body', tabIndex: 0 },
         h('h3', {}, `${role.name} 에이전트`),
         h('p', {}, ABOUT[id]),

@@ -2,6 +2,7 @@
 //   node art/render.mjs ship [계절 번호] [--draft 폴더]   배와 바다
 //   node art/render.mjs sea [계절 번호] [--draft 폴더]    뒤에 깔리는 바다만
 //   node art/render.mjs crew [--draft 폴더]              캐릭터
+// 해적선이 기본이고, 거북선은 --theme turtle을 붙인다.
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -53,8 +54,8 @@ try {
 </script>`;
 
 /** images마다 { name, width, height, samples, uniforms }를 그려 RGBA를 돌려준다. 한 장이 끝날 때마다 onImage를 부른다. */
-async function render(scene, images, onImage) {
-  const source = `${readFileSync(join(HERE, 'common.glsl'), 'utf8')}\n${readFileSync(join(HERE, `${scene}.glsl`), 'utf8')}`;
+async function render(files, images, onImage) {
+  const source = ['common', ...files].map((file) => readFileSync(join(HERE, `${file}.glsl`), 'utf8')).join('\n');
   const results = {};
   const profile = mkdtempSync(join(tmpdir(), 'desk-crew-art-'));
   await new Promise((resolve) => {
@@ -91,20 +92,24 @@ function save(bytes, width, height, target, clean = false) {
   rmSync(work, { recursive: true });
 }
 
-const CREW = ['spyglass', 'quill', 'hammer', 'mop', 'lens', 'chest', 'nap'];
+/** 테마마다 배와 캐릭터를 그리는 파일, 그리고 캐릭터 이름(uWho 순서) */
+const THEMES = {
+  ship: { scene: ['sea', 'ship'], crew: ['crew'], cast: ['spyglass', 'quill', 'hammer', 'mop', 'lens', 'chest', 'nap'] },
+  turtle: { scene: ['sea', 'turtle'], crew: ['army'], cast: ['flag', 'general', 'hammer', 'rammer', 'ledger', 'keg', 'nap', 'rower', 'oarsman', 'drummer', 'cook', 'guard', 'gunner'] },
+};
 const PIECES = ['body', 'head', 'lid', 'legL', 'legR', 'prop', 'arm'];
 const CELL = [300, 320];
 
 /** 조각마다 따로 그린 뒤 여백을 잘라 한 장에 모은다. 위치는 parts.js에 적는다. */
-async function crew(target, draft) {
+async function crew(theme, target, draft) {
   const [width, height] = CELL;
   const jobs = [];
-  CREW.forEach((who, uWho) => PIECES.forEach((piece, uPart) => {
+  theme.cast.forEach((who, uWho) => PIECES.forEach((piece, uPart) => {
     // 앉아 있는 선원은 몸통에 다리와 팔이 함께 있고, 늘 눈을 감고 있다.
     if (who === 'nap' && uPart >= 2) return;
     jobs.push({ name: `${who}.${piece}`, width, height, samples: draft ? 24 : 220, uniforms: { uWho, uPart } });
   }));
-  const images = await render('crew', jobs);
+  const images = await render(theme.crew, jobs);
   const cut = jobs.map(({ name }) => {
     const bytes = images[name];
     let [left, top, right, bottom] = [width, height, -1, -1];
@@ -112,7 +117,7 @@ async function crew(target, draft) {
       left = Math.min(left, x); right = Math.max(right, x); top = Math.min(top, y); bottom = Math.max(bottom, y);
     }
     return { name, bytes, left, top, w: right - left + 1, h: bottom - top + 1 };
-  });
+  }).filter(({ w }) => w > 0); // 도구가 없는 사람도 있다
   const sheet = 1024;
   let [x, y, row] = [0, 0, 0];
   for (const each of [...cut].sort((a, b) => b.h - a.h)) {
@@ -135,7 +140,11 @@ if (process.argv[1] === import.meta.filename) {
   const [kind, ...rest] = process.argv.slice(2);
   const at = rest.indexOf('--draft');
   const draft = at >= 0 ? rest[at + 1] : undefined;
-  const target = draft ?? join(HERE, '../public/scenes/ship');
+  const from = rest.indexOf('--theme');
+  const id = from >= 0 ? rest[from + 1] : 'ship';
+  const theme = THEMES[id];
+  if (!theme) throw new Error(`모르는 테마입니다: ${id}`);
+  const target = draft ?? join(HERE, '../public/scenes', id);
   mkdirSync(target, { recursive: true });
   if (kind === 'ship' || kind === 'sea') {
     const names = ['spring', 'summer', 'autumn', 'winter'];
@@ -145,10 +154,10 @@ if (process.argv[1] === import.meta.filename) {
     const jobs = only.flatMap((uSeason) => kinds.map(({ prefix, uPart, size }) => ({
       name: `${prefix}${names[uSeason]}`, width: size[0], height: size[1], samples, uniforms: { uSeason, uPart },
     })));
-    await render('ship', jobs, (name, bytes) => {
+    await render(theme.scene, jobs, (name, bytes) => {
       const { width: w, height: tall } = jobs.find((job) => job.name === name);
       save(bytes, w, tall, join(target, `${name}.${draft ? 'png' : 'webp'}`), !draft);
     });
   }
-  if (kind === 'crew') await crew(target, draft);
+  if (kind === 'crew') await crew(theme, target, draft);
 }

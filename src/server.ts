@@ -9,6 +9,8 @@ import type { Connection } from './connection.ts';
 import { editedFiles, FolderError, short } from './folder.ts';
 import type { Folders } from './folder.ts';
 import { runsCode } from './guard.ts';
+import { codexStatus } from './codex.ts';
+import { geminiStatus } from './gemini.ts';
 import { InstallerError } from './installer.ts';
 import { JiraError, TICKET_KEY } from './jira.ts';
 import type { TicketSource } from './jira.ts';
@@ -16,6 +18,8 @@ import { ActionError, lastSession } from './pipeline.ts';
 import type { Pipeline } from './pipeline.ts';
 import { describeGuides, GuideError, saveGuide } from './rules.ts';
 import type { Sessions } from './sessions.ts';
+import { isStep } from './setup.ts';
+import type { Setup } from './setup.ts';
 import type { Store } from './store.ts';
 import type { RepoConfig, Run, TicketMaterial } from './types.ts';
 
@@ -45,6 +49,7 @@ export interface ServerOptions {
   dataDir: string;
   demo: boolean;
   connection: Connection;
+  setup: Setup;
   folders: Folders;
   sessions: Sessions;
   /** Claude 앱에서 대화를 연다. 연습 모드에는 없다 */
@@ -237,12 +242,17 @@ export function createApp(options: ServerOptions): Server {
     }
     if (resource === 'tickets') return json(response, await options.tickets.list());
     if (resource === 'connections') return json(response, await options.connection.describe());
+    if (resource === 'setup') return json(response, await options.setup.describe());
     if (resource === 'agents') {
       return json(response, {
         ...describeGuides(repos),
         ...options.connection.choices(),
         checks: repos.map(({ id: repo, verify, noVerifyReason, commitStyle, commitMode }) => ({ id: repo, verify, noVerifyReason, commitStyle, commitMode })),
       });
+    }
+    if (resource === 'reviewers') {
+      const [codex, gemini] = await Promise.all([codexStatus(), geminiStatus()]);
+      return json(response, { codex, gemini });
     }
     if (resource === 'events') return stream(request, response);
     if (resource === 'runs' && id) {
@@ -342,6 +352,10 @@ export function createApp(options: ServerOptions): Server {
       } catch (error) {
         throw new ActionError(`Claude 앱을 열지 못했습니다. "터미널 명령 복사"로 열어주세요. (${(error as Error).message})`);
       }
+      return json(response, { ok: true });
+    }
+    if (resource === 'setup' && isStep(id)) {
+      options.setup.start(id, input.again === true);
       return json(response, { ok: true });
     }
     if (resource === 'installer') {

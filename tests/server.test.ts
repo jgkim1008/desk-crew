@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { DEFAULT_SETTINGS } from '../src/config.ts';
 import { Connection } from '../src/connection.ts';
+import type { ClaudeStatus } from '../src/connection.ts';
 import { createDemoRepos, createDemoSessions, DemoTickets, FAKE_CLAUDE } from '../src/demo/demo.ts';
 import { Pipeline } from '../src/pipeline.ts';
 import { cleanEnv } from '../src/process.ts';
@@ -14,6 +15,7 @@ import { Folders } from '../src/folder.ts';
 import { InstallerError } from '../src/installer.ts';
 import { createApp } from '../src/server.ts';
 import { Sessions } from '../src/sessions.ts';
+import { Setup } from '../src/setup.ts';
 import { Store } from '../src/store.ts';
 import { temporary } from './helpers.ts';
 
@@ -37,10 +39,17 @@ const connection = new Connection({
 });
 const folders = new Folders({ dataDir, settings: structuredClone(DEFAULT_SETTINGS), root });
 const sessions = new Sessions(createDemoSessions(dataDir), join(dataDir, 'sessions.json'));
+let claude: ClaudeStatus = { ok: false, missing: true, message: '' };
+const logins = join(root, 'logins');
+const setup = new Setup({
+  git: async () => true,
+  claude: async () => claude,
+  commands: { tools: ['/usr/bin/true'], claude: ['/bin/sh', '-c', 'sleep 0.5; echo 연결 안 됨 >&2; exit 7'], login: ['/bin/sh', '-c', `echo x >> ${logins}; exec sleep 30`] },
+});
 let installer = async () => ({ file: join(root, '설치.dmg'), size: 1000 });
 const revealed: string[] = [];
 const server = createApp({
-  folders, sessions, store, pipeline, tickets, repos, dataDir, demo: true, connection,
+  folders, sessions, store, pipeline, tickets, repos, dataDir, demo: true, connection, setup,
   makeInstaller: () => installer(),
   reveal: (file) => void revealed.push(file),
 });
@@ -219,4 +228,45 @@ test('설치 파일을 만들면 Finder에서 보여주고, 만들지 못하면 
   assert.equal(failed.status, 409);
   assert.match(failed.text, /만들지 못했습니다/);
   assert.equal(revealed.length, 1);
+});
+
+test('준비 안내: 없는 것을 알려주고, 실패는 그 단계에만 남기고, 로그인은 다시 시작할 수 있다', async () => {
+  const look = async () => JSON.parse((await send('GET', '/api/setup')).text);
+  const start = (step: string, again = false) => send('POST', `/api/setup/${step}`, own(), JSON.stringify({ again }));
+  const wait = async (until: (state: { running?: string }) => boolean) => {
+    for (let tries = 0; tries < 150; tries += 1) {
+      const state = await look();
+      if (until(state)) return state;
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    throw new Error('기다리던 상태가 되지 않았습니다.');
+  };
+  const starts = () => readFileSync(logins, 'utf8').trim().split('\n').length;
+  assert.deepEqual(await look(), { tools: true, claude: false, login: false, unknown: '' });
+  assert.equal((await start('format-disk')).status, 404);
+  assert.equal((await send('POST', '/api/setup/claude', { ...own(), Origin: 'http://evil.example' }, '{}')).status, 403);
+
+  // 설치가 끝나기 전에 실행 파일이 먼저 생겨도 로그인으로 넘어가지 않는다.
+  assert.equal((await start('claude')).status, 200);
+  claude = { ok: false, message: '' };
+  const installing = await look();
+  assert.deepEqual([installing.claude, installing.running], [false, 'claude']);
+  assert.equal((await start('login')).status, 409, '시작하지 못했으면 알린다');
+  const failed = await wait((state) => !state.running);
+  assert.equal(failed.problem.step, 'claude');
+  assert.match(failed.problem.message, /설치하지 못했습니다.*연결 안 됨/);
+
+  assert.equal((await start('login')).status, 200);
+  assert.deepEqual(await look(), { tools: true, claude: true, login: false, unknown: '', running: 'login' });
+  await start('login');
+  await new Promise((done) => setTimeout(done, 200));
+  assert.equal(starts(), 1, '두 번 눌러도 한 번만 실행한다');
+  await start('login', true);
+  await new Promise((done) => setTimeout(done, 200));
+  assert.deepEqual([(await look()).running, (await look()).problem, starts()], ['login', undefined, 2], '먼저 하던 로그인이 끝나도 새 로그인은 계속한다');
+  await setup.stop();
+  assert.equal((await look()).running, undefined);
+
+  claude = { ok: false, unknown: true, message: '확인 못 함' };
+  assert.equal((await look()).unknown, '확인 못 함');
 });

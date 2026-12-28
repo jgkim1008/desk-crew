@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -21,22 +21,27 @@ function setup(body: string, change: (repos: RepoConfig[]) => void = () => {}) {
   tickets.bodies.set('DEMO-1', body);
   const notices: string[] = [];
   const opened: string[] = [];
+  const settings = structuredClone(DEFAULT_SETTINGS);
+  const codexBinary = join(root, 'codex');
+  const gemini = { binary: join(root, 'gemini'), key: async () => 'test-key' };
   const build = (claudeBinary = FAKE_CLAUDE) => {
     const store = new Store(dataDir);
     const pipeline = new Pipeline({
       store,
-      settings: structuredClone(DEFAULT_SETTINGS),
+      settings,
       repos,
       tickets,
       dataDir,
       env: cleanEnv(),
       claudeBinary,
+      codexBinary,
+      gemini,
       notify: (title) => notices.push(title),
       openSession: async (session) => void opened.push(session),
     });
     return { store, pipeline };
   };
-  return { root, dataDir, tickets, notices, opened, build, ...build(), web: join(root, 'demo-web'), api: join(root, 'demo-api') };
+  return { root, dataDir, settings, codexBinary, gemini, tickets, notices, opened, build, ...build(), web: join(root, 'demo-web'), api: join(root, 'demo-api') };
 }
 
 /** 멈춘 뒤 이어서 할 때는 고치다 기다리지 않게 한다. */
@@ -325,6 +330,53 @@ test('저장된 사용량이 한도에 가까워도 그 사이 초기화됐으�
   await pipeline.idle();
   status(run, 'awaiting_approval');
   assert.equal(pipeline.limit?.sevenDay?.utilization, 0.01);
+});
+
+test('리뷰를 Codex에 맡기고, 한도에 걸리면 Claude로 바꿔 이어갈 수 있다', async () => {
+  const context = setup('문구 변경');
+  const codex = (...lines: object[]) => {
+    writeFileSync(context.codexBinary, `#!/bin/bash\nprintf '%s\\n' "$@" > '${context.root}/args'\ncat > '${context.root}/asked'\n${lines.map((line) => `echo '${JSON.stringify(line)}'`).join('\n')}\n`);
+    chmodSync(context.codexBinary, 0o755);
+  };
+  context.settings.models.review = 'codex';
+  context.settings.privateFolders = ['/숨긴/폴더'];
+  codex({ type: 'turn.failed', error: { message: 'usage limit' } });
+  const run = await toApproval(context);
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'paused');
+  assert.deepEqual([run.stage, run.resumeAt, run.repos[0].commits.length], ['review', undefined, 0]);
+  assert.match(run.message, /Codex 사용 한도.*Claude로 바꾸고/);
+
+  const review = { summary: 'Codex 검토', findings: [{ severity: 'low', repo: 'demo-web', file: 'src/page.txt', line: 1, text: '확인' }] };
+  codex({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(review) } }, { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } });
+  await context.pipeline.resume(run.id);
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.deepEqual([run.reviewSummary, run.findings.length, run.sessions?.review], ['Codex 검토', 1, undefined]);
+  assert.match(readFileSync(join(context.root, 'asked'), 'utf8'), /변경 내용/);
+  assert.match(readFileSync(join(context.root, 'args'), 'utf8'), /"\/숨긴\/폴더"="deny"/);
+
+  codex({ type: 'turn.failed', error: { message: 'usage limit' } });
+  context.settings.models.review = 'sonnet';
+  await context.pipeline.revise(run.id, '한 번 더');
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.notEqual(run.reviewSummary, 'Codex 검토');
+});
+
+test('리뷰를 Gemini에 맡긴다', async () => {
+  const context = setup('문구 변경');
+  const review = { summary: 'Gemini 검토', findings: [] };
+  const lines = [{ type: 'message', role: 'assistant', content: JSON.stringify(review), delta: true }, { type: 'result', status: 'success', stats: { input_tokens: 5 } }];
+  writeFileSync(context.gemini.binary, `#!/usr/bin/env node\nconsole.log(${JSON.stringify(lines.map((line) => JSON.stringify(line)).join('\n'))});\n`);
+  chmodSync(context.gemini.binary, 0o755);
+  context.settings.models.review = 'gemini:flash';
+  const run = await toApproval(context);
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.deepEqual([run.reviewSummary, run.sessions?.review], ['Gemini 검토', undefined]);
 });
 
 test('커넥터가 붙은 채 시작되면 바로 멈춘다', async () => {

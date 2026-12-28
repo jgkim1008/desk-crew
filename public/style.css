@@ -276,6 +276,10 @@ dialog.agents[open] { height: 86vh; grid-template-rows: auto auto minmax(0, 1fr)
 .link-card summary { cursor: pointer; font-weight: 600; }
 .link-card form { display: grid; gap: 14px; margin-top: 12px; }
 .steps-list { padding-left: 20px; }
+dialog.setup { width: 520px; max-width: 92vw; }
+.setup-steps, .setup-list { display: grid; gap: 12px; }
+.setup-list { list-style: none; }
+.setup-list > :not([aria-current]) { padding-block: 10px; background: var(--sunken); }
 .field { display: grid; gap: 4px; }
 .problem { color: var(--red); font-weight: 600; }
 .success { color: var(--sage); font-weight: 600; }

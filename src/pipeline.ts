@@ -2,6 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { callClaude, EDIT_TOOLS, READ_TOOLS } from './claude.ts';
+import { callCodex, isCodex } from './codex.ts';
+import { callGemini, isGemini } from './gemini.ts';
+import type { GeminiOptions } from './gemini.ts';
 import type { ClaudeCall, FailureReason, Permission, UsageLimit } from './claude.ts';
 import { COMMAND_TOOLS, FREE_TOOLS, listCommands, MAX_ASK, screen } from './commands.ts';
 import type { Command, ToolRequest } from './commands.ts';
@@ -16,7 +19,7 @@ import { killOrphan } from './process.ts';
 import * as prompts from './prompts.ts';
 import { writeFolderRules, writeRules } from './rules.ts';
 import type { Store } from './store.ts';
-import type { Analysis, Asking, ClaudeStage, Plan, RepoConfig, RepoState, ReviewFinding, Run, RunStatus, Settings, Stage, TicketMaterial } from './types.ts';
+import type { ActiveProcess, Analysis, Asking, ClaudeStage, Plan, RepoConfig, RepoState, ReviewFinding, Run, RunStatus, Settings, Stage, TicketMaterial } from './types.ts';
 import { check, ensureBaseline, expandCommands, runCommand as runShell } from './verify.ts';
 import type { CommandContext } from './verify.ts';
 
@@ -28,6 +31,8 @@ export interface PipelineOptions {
   dataDir: string;
   env: Record<string, string>;
   claudeBinary?: string;
+  codexBinary?: string;
+  gemini?: GeminiOptions;
   notify?: (title: string, message: string) => void;
   /** Claude 앱에서 대화를 연다. 연습 모드에는 없다 */
   openSession?: (sessionId: string, cwd: string) => Promise<void>;
@@ -633,31 +638,39 @@ export class Pipeline {
   }
 
   private async claude<T>(run: Run, call: Pick<ClaudeCall, 'tools' | 'schema' | 'prompt' | 'rulesFile' | 'resume' | 'forkName' | 'signal' | 'onEdit' | 'editOnly' | 'readAlso' | 'onAsk' | 'onDone' | 'builtin'>, stage: ClaudeStage) {
-    await this.checkLimit(call.signal);
-    let last = '';
     const { timeouts, models, efforts } = this.options.settings;
-    const outcome = await callClaude<T>(
+    // 파일을 고치는 단계의 안전장치는 Claude Code에만 맞춰져 있다.
+    const other = stage !== 'review' || !call.schema ? undefined : isCodex(models[stage]) ? 'Codex' : isGemini(models[stage]) ? 'Gemini' : undefined;
+    if (!other) await this.checkLimit(call.signal);
+    let last = '';
+    const common = {
+      ...call,
+      model: models[stage],
+      effort: efforts[stage],
+      cwd: run.folder ?? run.workspace,
+      denyRead: run.folder ? this.options.settings.privateFiles : [],
+      timeoutMs: timeouts.stageMinutes * 60_000,
+      idleMs: timeouts.idleMinutes * 60_000,
+      onActivity: (kind: 'tool' | 'thinking' | 'error', text: string) => {
+        if (kind === 'thinking' && last === text) return;
+        last = text;
+        this.store.log(run, kind, text);
+      },
+      onStart: (active: Omit<ActiveProcess, 'label'>) => {
+        run.active = { ...active, label: other?.toLowerCase() ?? 'claude' };
+        this.store.save(run);
+      },
+    };
+    if (other) this.store.log(run, 'info', `${other}가 검토합니다`);
+    // 다른 회사로 나가므로, 저장소 복사본에서도 막고 준비·검증 명령에만 막던 폴더도 막는다.
+    const reading = { ...common, denyRead: [...this.options.settings.privateFiles, ...this.options.settings.privateFolders], schema: call.schema! };
+    const outcome = other === 'Codex' ? await callCodex<T>(reading, this.options.codexBinary) : other ? await callGemini<T>(reading, this.options.gemini) : await callClaude<T>(
       {
-        ...call,
-        model: models[stage],
-        effort: efforts[stage],
-        cwd: run.folder ?? run.workspace,
-        denyRead: run.folder ? this.options.settings.privateFiles : [],
-        timeoutMs: timeouts.stageMinutes * 60_000,
-        idleMs: timeouts.idleMinutes * 60_000,
-        onActivity: (kind, text) => {
-          if (kind === 'thinking' && last === text) return;
-          last = text;
-          this.store.log(run, kind, text);
-        },
+        ...common,
         onSession: (session) => {
           const old = run.sessions?.[stage];
           if (run.from && old && old !== session) run.oldSessions = [...(run.oldSessions ?? []), old];
           run.sessions = { ...run.sessions, [stage]: session };
-          this.store.save(run);
-        },
-        onStart: (active) => {
-          run.active = { ...active, label: 'claude' };
           this.store.save(run);
         },
         onLimit: (limit) => this.setLimit(limit),
@@ -679,7 +692,7 @@ export class Pipeline {
       const fullest = windows.sort((a, b) => b.utilization - a.utilization)[0];
       return new Stop('paused', message, fullest ? fullest.resetsAt * 1000 : undefined);
     }
-    if (reason === 'login') return new Stop('paused', message);
+    if (reason === 'login' || reason === 'paused') return new Stop('paused', message);
     if (reason === 'cancelled') return new Stop('interrupted', message);
     return new Stop('failed', message);
   }

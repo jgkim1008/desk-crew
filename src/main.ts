@@ -14,13 +14,16 @@ import { Pipeline } from './pipeline.ts';
 import { cleanEnv, runtimeEnv } from './process.ts';
 import { createApp } from './server.ts';
 import { Sessions } from './sessions.ts';
+import { Setup } from './setup.ts';
 import { Store } from './store.ts';
 import type { RepoConfig, Settings } from './types.ts';
 
 const quiet = process.argv.includes('--no-open');
 const REPOS = join(ROOT, 'config/repos.json');
-if (INSTALLED) process.env.PATH = loginPath();
+// 안내 화면에서 Claude Code를 설치하면 이 폴더에 들어간다. 앱을 다시 켜지 않아도 찾을 수 있게 넣어 둔다.
+process.env.PATH = INSTALLED ? loginPath() : `${process.env.PATH}:${join(homedir(), '.local/bin')}`;
 const pipelines: Pipeline[] = [];
+const setup = new Setup();
 /** 이 앱이 쓰는 포트. 검증 명령이 접속하지 못하게 막는다 */
 const ports: number[] = [];
 
@@ -93,7 +96,7 @@ async function launch(demo: boolean): Promise<string> {
   });
   // 연습 모드의 가짜 Claude가 사용자의 파일을 건드리지 않게 연습용 폴더만 고르게 한다.
   const folders = new Folders({ dataDir, settings, root: demo ? join(dataDir, 'repos') : homedir(), rootAllowed: demo });
-  const server = createApp({ folders, sessions, openSession, store, pipeline, tickets, repos, dataDir, demo, connection, openReal: demo ? openReal : undefined, makeInstaller, reveal });
+  const server = createApp({ folders, sessions, openSession, store, pipeline, tickets, repos, dataDir, demo, connection, setup, openReal: demo ? openReal : undefined, makeInstaller, reveal });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', (error: NodeJS.ErrnoException) => reject(error.code === 'EADDRINUSE' ? new AlreadyRunning(url) : error));
@@ -138,7 +141,7 @@ async function stop(): Promise<void> {
   stopping = Date.now();
   // 창에는 Ctrl+C를 다시 누르는 길이 없어, 네트워크 명령이 멈춰 있어도 끝나게 시간을 정해 둔다.
   if (INSTALLED) setTimeout(() => process.exit(1), STOP_MS);
-  await Promise.all(pipelines.map((pipeline) => pipeline.shutdown()));
+  await Promise.all([setup.stop(), ...pipelines.map((pipeline) => pipeline.shutdown())]);
   process.exit(0);
 }
 

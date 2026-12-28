@@ -5,6 +5,7 @@ import { openCharacters } from './characters.js';
 import { openThemes, savedTheme, themeName } from './themes.js';
 import { openConnections } from './connections.js';
 import { openInstaller } from './installer.js';
+import { offerSetup } from './setup.js';
 import { answersOf, copy, forgetDetail, hintsFor, renderDetail } from './detail.js';
 import { mountCommands } from './commands.js';
 import { examples, fill } from './examples.js';
@@ -138,8 +139,11 @@ function connectJira() {
     state.jiraReady = true;
     drawConnection();
     loadTickets();
-  });
+  }, setupActions);
 }
+
+/** 준비 안내가 끝난 뒤 이어서 할 수 있는 일 */
+const setupActions = { demo: () => state.demo, pickFolder: () => pickFolder(), connectJira: () => connectJira() };
 
 function drawLimits() {
   const names = { fiveHour: '5시간 사용량', sevenDay: '7일 사용량' };
@@ -536,6 +540,8 @@ await loadState();
 connect();
 document.addEventListener('visibilitychange', connect);
 const loaded = reload();
+// 연습 모드는 가짜 Claude를 쓰므로 준비할 것이 없다.
+if (!state.demo) offerSetup(setupActions);
 
 /** 주소에 적힌 것을 연다. 뒤로 가기를 눌러도 화면이 따라간다. */
 function openAddress(wanted = location.hash.slice(1)) {

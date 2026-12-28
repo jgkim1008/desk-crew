@@ -1,11 +1,12 @@
 import { api, h, toast } from './dom.js';
+import { openSetup } from './setup.js';
 
 const TOKEN_PAGE = 'https://id.atlassian.com/manage-profile/security/api-tokens';
 
 const mark = (ok, good, bad) => h('span', { class: 'status', 'data-status': ok ? 'done' : 'paused' }, ok ? good : bad);
 
 /** 연결 창. 저장에 성공하면 onChange를 부른다. */
-export function openConnections(demo, onChange) {
+export function openConnections(demo, onChange, setup) {
   const dialog = document.getElementById('dialog');
   dialog.className = 'wide connections';
   const close = () => h('button', { type: 'button', class: 'quiet', onclick: () => dialog.close() }, '닫기');
@@ -63,7 +64,9 @@ export function openConnections(demo, onChange) {
             h('div', { class: 'actions' }, save)))),
       h('section', { class: 'link-card' },
         h('div', { class: 'row' }, h('h3', {}, 'Claude Code'), mark(data.claude.ok, '연결됨', '확인 필요')),
-        h('p', {}, data.claude.message)),
+        h('p', {}, data.claude.message),
+        // 로그인이 만료돼도 연결됨으로 나올 수 있어, 다시 로그인하는 길을 늘 남겨 둔다.
+        h('div', { class: 'actions' }, h('button', { type: 'button', class: data.claude.ok ? '' : 'primary', onclick: () => openSetup(setup, { again: data.claude.ok }) }, data.claude.ok ? '다시 로그인' : data.claude.missing ? '설치하고 로그인하기' : '로그인하기'))),
       h('section', { class: 'link-card' },
         h('div', { class: 'row' }, h('h3', {}, `저장소 ${data.repos.length}개`), mark(!data.reposProblem && data.repos.every((repo) => repo.found), '연결됨', data.reposProblem ? '확인 필요' : '폴더 없음')),
         data.reposProblem && h('p', { class: 'problem' }, `저장소 목록을 읽지 못했습니다. ${data.reposProblem}`),

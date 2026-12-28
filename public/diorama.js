@@ -28,6 +28,8 @@ const WORKING_TEXT = {
 
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const cast = {};
+/** 작업과 상관없이 늘 제 일을 하는 배경 인물. 이름표와 말풍선이 없고 눌러도 반응하지 않는다. */
+let extras = [];
 let sheet;
 /** 뒤 캔버스에는 풍경과 하늘, 앞 캔버스에는 디오라마와 캐릭터, 비처럼 앞에 오는 것을 그린다. */
 let back;
@@ -78,7 +80,7 @@ class Actor {
     if (this.script?.next(dt).done) this.script = undefined;
   }
 
-  get scale() { return scene.scale(this.y); }
+  get scale() { return scene.scale(this.y) * (this.role.size ?? 1); }
 
   /** 원본 그림의 한 점이 무대 어디에 놓이는지 */
   point(x, y) {
@@ -268,6 +270,12 @@ export function showTheme(id) {
     cast[each] = actor;
     actor.setMood('idle');
   }
+  extras = (scene.extras ?? []).map((role) => {
+    const actor = new Actor('', role);
+    actor.face = role.face ?? actor.front;
+    actor.setMood('working');
+    return actor;
+  });
   Object.assign(direction, { run: '', cue: '', lead: '', queue: [], scene: undefined });
   showRun(...shown);
   sheet = undefined;
@@ -301,8 +309,9 @@ function paint() {
   drawFront(pen, SCENE, view);
   if (!calm.matches) drawFire();
   scene.drawGround?.(pen, sheet, calm.matches ? 0 : clock);
-  for (const actor of Object.values(cast).sort((a, b) => a.y - b.y)) {
+  for (const actor of [...Object.values(cast), ...extras].sort((a, b) => a.y - b.y)) {
     actor.draw();
+    if (!actor.plate) continue;
     const top = actor.custom ? 290 : actor.rig.foot[1] - actor.rig.top;
     place(actor.plate, actor.x, actor.y + 6);
     place(actor.bubble, actor.x, actor.y - (top + actor.pose.hop) * actor.scale - 8);
@@ -335,9 +344,9 @@ function place(element, x, y) {
 function tick(now) {
   requestAnimationFrame(tick);
   if (!sheet) return;
-  // 일하는 캐릭터가 없으면 숨 쉬는 정도만 보이면 되므로 천천히 그린다.
-  const busy = direction.scene || (isStormy() && !calm.matches) || particles.length > 3 || Object.values(cast).some((actor) => actor.id !== 'rest' && actor.script);
-  if (now - previous < (busy ? 15 : 62)) return;
+  // 일하는 캐릭터가 없으면 숨 쉬는 정도만 보이면 되므로 천천히 그린다. 배경 인물이 움직이면 그 중간으로 그린다.
+  const busy = direction.scene || (isStormy() && !calm.matches) || (particles.length > 3 && !extras.length) || Object.values(cast).some((actor) => actor.id !== 'rest' && actor.script);
+  if (now - previous < (busy ? 15 : extras.length && !calm.matches ? 32 : 62)) return;
   const dt = Math.min(0.1, (now - previous) / 1000);
   previous = now;
   step(dt);
@@ -349,7 +358,7 @@ export function step(seconds) {
   const dt = seconds * (direction.scene ? Math.min(2.4, 1.15 + direction.queue.length * 0.45) : 1);
   clock += dt;
   advanceSeason(seconds, view);
-  for (const actor of Object.values(cast)) actor.advance(dt);
+  for (const actor of [...Object.values(cast), ...extras]) actor.advance(dt);
   if (direction.scene?.next(dt).done) direction.scene = undefined;
   if (!direction.scene && direction.queue.length) {
     direction.scene = play(direction.queue.shift());

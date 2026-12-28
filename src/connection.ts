@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import { DEFAULT_SETTINGS, expandHome, loadSettings, saveSettings } from './config.ts';
 import { Jira } from './jira.ts';
 import { EFFORTS } from './claude.ts';
+import { isCodex } from './codex.ts';
+import { isGemini } from './gemini.ts';
 import { cleanEnv, runtimeEnv } from './process.ts';
 import type { ClaudeStage, RepoConfig, Settings } from './types.ts';
 
@@ -65,18 +67,27 @@ async function findCloudId(site: string): Promise<string> {
   throw new ConnectionError(`${site}에서 Jira를 찾지 못했습니다. 주소와 인터넷 연결을 확인해 주세요.`);
 }
 
-function claudeStatus(): Promise<{ ok: boolean; message: string }> {
+export interface ClaudeStatus {
+  ok: boolean;
+  /** Claude Code가 설치되어 있지 않다 */
+  missing?: boolean;
+  /** 답을 받지 못해 로그인했는지 알 수 없다 */
+  unknown?: boolean;
+  message: string;
+}
+
+export function claudeStatus(): Promise<ClaudeStatus> {
   return new Promise((resolve) => {
     execFile('claude', ['auth', 'status'], { env: cleanEnv(), timeout: 15_000 }, (error, stdout) => {
-      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return resolve({ ok: false, message: 'Claude Code가 설치되어 있지 않습니다.' });
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return resolve({ ok: false, missing: true, message: 'Claude Code가 설치되어 있지 않습니다.' });
       let loggedIn: unknown;
       try {
         // 계정 정보도 함께 오지만 로그인 여부만 쓴다.
         loggedIn = JSON.parse(stdout).loggedIn;
       } catch {
-        return resolve({ ok: false, message: '로그인 상태를 확인하지 못했습니다.' });
+        return resolve({ ok: false, unknown: true, message: '로그인 상태를 확인하지 못했습니다.' });
       }
-      resolve(loggedIn === true ? { ok: true, message: '로그인되어 있습니다.' } : { ok: false, message: '터미널에서 claude를 실행해 로그인해 주세요.' });
+      resolve(loggedIn === true ? { ok: true, message: '로그인되어 있습니다.' } : { ok: false, message: '로그인이 필요합니다.' });
     });
   });
 }
@@ -140,6 +151,7 @@ export class Connection {
   choose(stage: string, model: string, effort: string): Pick<Settings, 'models' | 'efforts'> {
     if (!Object.hasOwn(DEFAULT_SETTINGS.models, stage)) throw new ConnectionError('모델을 고를 수 없는 에이전트입니다.');
     if (!/^[A-Za-z][\w.:[\]-]{0,99}$/.test(model)) throw new ConnectionError('모델 이름이 올바르지 않습니다.');
+    if ((isCodex(model) || isGemini(model)) && stage !== 'review') throw new ConnectionError('Codex와 Gemini는 리뷰 에이전트에서만 고를 수 있습니다.');
     if (effort && !EFFORTS.includes(effort)) throw new ConnectionError('노력 값이 올바르지 않습니다.');
     const { models, efforts } = structuredClone(this.choices());
     models[stage as ClaudeStage] = model;

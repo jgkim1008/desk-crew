@@ -425,7 +425,7 @@ export function renderDetail(root, about, run, context) {
     body(run, context),
   ].flat(Infinity).filter(Boolean));
   about.replaceChildren(...[
-    h('p', { class: 'muted' }, [run.folderShort, !run.folder && run.analysis && KIND[run.analysis.kind], run.fixAttempts && `자동 수정 ${run.fixAttempts}번`, usage.calls && `Claude 호출 ${usage.calls}번`].filter(Boolean).join(' · ')),
+    h('p', { class: 'muted' }, [run.folderShort, !run.folder && run.analysis && KIND[run.analysis.kind], run.fixAttempts && `자동 수정 ${run.fixAttempts}번`, usage.calls && `AI 호출 ${usage.calls}번`].filter(Boolean).join(' · ')),
     run.from && h('p', { class: 'muted' }, 'Claude 앱에서 한 말과 여기서 한 말을 함께 보여줍니다. 여기서 한 말은 Claude 앱의 원래 대화에는 나오지 않습니다.'),
     !waiting && run.status !== 'discarded' && continueBox(run, context),
     !waiting && run.folder && run.status !== 'discarded' && discardButton(run, context),

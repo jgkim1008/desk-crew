@@ -7,7 +7,7 @@ import type { ActiveProcess, Usage } from './types.ts';
 export const READ_TOOLS = ['Read', 'Grep', 'Glob'];
 export const EDIT_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob'];
 
-const SECRET_GLOBS = [
+export const SECRET_GLOBS = [
   '**/.env', '**/.env.*', '**/*.env', '**/*.env.*', '**/*.p12', '**/*.pem', '**/*.jks', '**/*.keystore', '**/*.key',
   '**/application-*prod*', '**/application-*real*',
 ];
@@ -55,6 +55,9 @@ export interface ClaudeCall {
   builtin?: boolean;
 }
 
+/** 다른 회사의 AI에게는 읽기만 하는 일을 맡긴다. 파일을 고치는 일은 맡기지 않는다 */
+export type ReadCall = Pick<ClaudeCall, 'model' | 'effort' | 'prompt' | 'cwd' | 'readAlso' | 'denyRead' | 'rulesFile' | 'timeoutMs' | 'idleMs' | 'signal' | 'onActivity' | 'onStart'> & { schema: object };
+
 export type Permission = { allow: true } | { allow: false; message: string };
 
 const COMMAND_NOTE = `사용자는 데스크 크루라는 앱의 화면에서 명령어를 실행했습니다.
@@ -81,7 +84,8 @@ export interface UsageLimit {
   at: number;
 }
 
-export type FailureReason = 'limit' | 'login' | 'timeout' | 'idle' | 'cancelled' | 'format' | 'tools' | 'other';
+/** paused는 언제 풀리는지 모르는 한도에 걸린 것이다. 이 앱이 아는 Claude 사용량과 상관없다 */
+export type FailureReason = 'limit' | 'paused' | 'login' | 'timeout' | 'idle' | 'cancelled' | 'format' | 'tools' | 'other';
 
 export type ClaudeOutcome<T> =
   | { ok: true; data: T; sessionId: string; usage: Usage }
@@ -157,7 +161,8 @@ function addUsage(result: any): Usage {
 
 const MESSAGES: Record<FailureReason, string> = {
   limit: 'Claude 사용 한도에 도달했습니다.',
-  login: 'Claude 로그인이 필요합니다. 터미널에서 claude를 실행해 로그인해 주세요.',
+  paused: '사용 한도에 도달했습니다.',
+  login: 'Claude 로그인이 필요합니다. 위쪽의 Jira 연결 버튼을 누르고 Claude Code 칸에서 로그인해 주세요.',
   timeout: '정해진 시간을 넘겨 멈췄습니다.',
   idle: '오랫동안 응답이 없어 멈췄습니다.',
   cancelled: '사용자가 중지했습니다.',
