@@ -6,7 +6,7 @@ import { RIGS } from './rigs.js';
 // 해적선 디오라마. 그림은 art/ship.glsl과 art/crew.glsl로 만들었다.
 
 /** 망치질하면 바닥에 남고 대걸레가 치우는 나무 부스러기 */
-const shavings = [];
+let shavings = [];
 
 const glint = (x, y) => emit({ kind: 'spark', x: x + random(-26, 26), y: y + random(-12, 8), vx: random(-10, 10), vy: random(-34, -14), gravity: 0, life: random(0.6, 1.1), size: random(2, 4), color: '255,214,110' });
 
@@ -257,6 +257,22 @@ export const scene = {
   center: [890, 562],
   lanterns: [[1556, 262], [1492, 560]],
   windows: [[1268, 748], [1394, 764]],
+  /** 무대가 여럿일 때 이 선을 따라 오려 한 풍경에 늘어놓는다. soft는 가장자리를 흐리는 너비, sign은 LLM 이름을 놓을 자리다. */
+  cut: {
+    outline: [
+      [195, 305], [690, 165], [650, 125], [650, 100], [850, 80], [850, 0], [1032, 0], [1032, 85], [1155, 75], [1155, 100], [1115, 170], [1310, 265], [1520, 215], [1580, 215],
+      [1575, 350], [1550, 560], [1515, 895], [1380, 870], [1330, 950], [1150, 975], [1110, 900], [960, 880], [970, 1030], [830, 1050], [700, 1010], [690, 800], [560, 770],
+      [380, 640], [295, 520], [285, 410], [200, 360],
+    ],
+    soft: 20,
+    sign: [1010, 900],
+  },
+  /** 무대에 남아 다음 동작으로 이어지는 것. 무대가 여럿이면 무대마다 따로 둔다. */
+  ground: {
+    fresh: () => ({ shavings: [] }),
+    read: () => ({ shavings }),
+    use: (saved) => { ({ shavings } = saved); },
+  },
   drawGround(pen, sheet, clock) {
     drawRipples(pen, clock);
     drawShavings(pen);

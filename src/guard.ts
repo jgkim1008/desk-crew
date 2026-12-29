@@ -1,4 +1,5 @@
-import { lstatSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import type { Plan } from './types.ts';
 
@@ -9,6 +10,28 @@ export function safePath(path: string): string | undefined {
   if (clean === '.' || clean === '..' || clean.startsWith(`..${sep}`)) return undefined;
   if (clean.split(sep).some((part) => part.toLowerCase() === '.git')) return undefined;
   return clean;
+}
+
+/**
+ * 원본의 위치로 적은 비밀 파일 규칙을 저장소 복사본에서도 통하게 한다.
+ * 이름만 적은 규칙은 어디서나 통하므로 그대로 둔다.
+ */
+export function rulesInCopies(rules: string[], copies: { original: string; copy: string }[]): string[] {
+  const moved = rules.flatMap((rule) => {
+    const path = rule.startsWith('~/') ? join(homedir(), rule.slice(2)) : rule;
+    if (!path.includes('/')) return [];
+    return copies.flatMap(({ original, copy }) => {
+      if (path.startsWith('/')) {
+        // `//`로 시작하는 것도 전체 경로다.
+        const full = path.replace(/^\/+/, '/');
+        return full.startsWith(`${original}/`) ? [copy + full.slice(original.length)] : [];
+      }
+      const inside = path.replace(/^\.\//, '');
+      const name = `${basename(original)}/`;
+      return [join(copy, inside), ...(inside.startsWith(name) ? [join(copy, inside.slice(name.length))] : [])];
+    });
+  });
+  return [...new Set([...rules, ...moved])];
 }
 
 /** 검증이나 설치 때 실행되는 설정·스크립트. 승인 화면에서 따로 표시한다. */
@@ -50,6 +73,37 @@ export function insideWorktree(worktree: string, path: string): string {
   const real = realpathSync(parent);
   if (real !== root && !real.startsWith(root + sep)) throw new Error(`작업 폴더 밖을 가리키는 경로입니다: ${path}`);
   return target;
+}
+
+/** 디스크에 적힌 그대로의 경로. 한글 이름은 자모가 나뉜 형태로 저장돼 있을 수 있어, 글자를 그대로 비교하는 샌드박스에는 이것을 넘긴다. */
+export function onDisk(root: string, path: string): string {
+  let at = root;
+  for (const part of path.split('/')) {
+    const names = existsSync(at) ? readdirSync(at) : [];
+    at = join(at, names.includes(part) ? part : names.find((name) => name.normalize('NFC') === part.normalize('NFC')) ?? part);
+  }
+  return at;
+}
+
+/** 폴더 안의 링크를 지운다. 링크가 가리키는 파일은 건드리지 않는다. 지운 링크를 돌려준다. */
+export function dropLinks(path: string): string[] {
+  const state = lstatSync(path, { throwIfNoEntry: false });
+  if (state?.isSymbolicLink()) {
+    unlinkSync(path);
+    return [path];
+  }
+  return state?.isDirectory() ? readdirSync(path).flatMap((name) => dropLinks(join(path, name))) : [];
+}
+
+/** 파일을 넣을 폴더를 미리 만든다. 돌려준 함수를 부르면 끝까지 빈 폴더만 다시 지운다. */
+export function makeParents(files: string[]): () => void {
+  const made = files.flatMap((file) => mkdirSync(dirname(file), { recursive: true }) ?? []);
+  const tidy = (folder: string): void => {
+    if (!existsSync(folder)) return;
+    for (const item of readdirSync(folder, { withFileTypes: true })) if (item.isDirectory()) tidy(join(folder, item.name));
+    if (!readdirSync(folder).length) rmdirSync(folder);
+  };
+  return () => made.forEach(tidy);
 }
 
 /** 대소문자만 다른 이름인지. macOS 디스크는 이런 두 이름을 같은 파일로 본다. */

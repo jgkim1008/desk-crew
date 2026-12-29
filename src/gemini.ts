@@ -3,6 +3,7 @@ import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, normalize, relative, isAbsolute } from 'node:path';
 import { SECRET_GLOBS } from './claude.ts';
+import { canWrite, editNote, HOW } from './codex.ts';
 import type { ClaudeOutcome, FailureReason, ReadCall } from './claude.ts';
 import { cleanEnv, runProcess } from './process.ts';
 import type { Usage } from './types.ts';
@@ -12,13 +13,14 @@ const PREFIX = /^gemini(?::(.+))?$/;
 export const isGemini = (model: string) => PREFIX.test(model);
 
 const TOOLS = ['read_file', 'read_many_files', 'glob', 'grep_search', 'list_directory'];
-const POLICY = `[[rule]]
+const EDIT_TOOLS = ['replace', 'write_file'];
+const policyOf = (tools: string[]) => `[[rule]]
 toolName = "*"
 decision = "deny"
 priority = 1
 
 [[rule]]
-toolName = ${JSON.stringify(TOOLS)}
+toolName = ${JSON.stringify(tools)}
 decision = "allow"
 priority = 900
 `;
@@ -37,8 +39,8 @@ const SETTINGS = {
   context: { fileName: ['desk-crew-does-not-load-this.md'] },
 };
 
-const quote = (path: string) => `"${path.replace(/["\\]/g, '\\$&')}"`;
-const real = (path: string) => {
+export const quote = (path: string) => `"${path.replace(/["\\]/g, '\\$&')}"`;
+export const real = (path: string) => {
   try {
     return realpathSync(path);
   } catch {
@@ -78,7 +80,7 @@ export function globPatterns(glob: string, cwd: string): string[] {
 }
 
 /** 실행 파일을 읽는 데 필요한 폴더. 홈 폴더에 설치한 Node나 Gemini도 읽을 수 있어야 한다. */
-function programFolders(path: string): string[] {
+export function programFolders(path: string): string[] {
   const file = real(path);
   const modules = file.indexOf('/node_modules/');
   if (modules > 0) return [file.slice(0, modules + '/node_modules'.length)];
@@ -86,7 +88,7 @@ function programFolders(path: string): string[] {
 }
 
 /** 뒤에 적은 규칙이 앞의 규칙을 이긴다. Gemini의 도구 제한이 뚫려도 파일은 이 규칙이 지킨다. */
-export function geminiProfile(call: Pick<ReadCall, 'cwd' | 'readAlso' | 'denyRead'>, home: string, programs: string[] = []): string {
+export function geminiProfile(call: Pick<ReadCall, 'cwd' | 'readAlso' | 'denyRead' | 'editOnly' | 'writeIn'>, home: string, programs: string[] = []): string {
   const cwd = real(call.cwd);
   const folders = (paths: string[]) => paths.map((path) => `(subpath ${quote(path)})`).join(' ');
   // git 기록에는 지금은 지운 비밀 파일도 남아 있을 수 있다. 저장소의 Gemini 설정은 다른 프로그램을 띄울 수 있다.
@@ -97,11 +99,13 @@ export function geminiProfile(call: Pick<ReadCall, 'cwd' | 'readAlso' | 'denyRea
     '(version 1)',
     '(allow default)',
     '(deny file-write*)',
-    `(allow file-write* ${folders([home, '/dev'])})`,
+    `(allow file-write* ${folders([home, '/dev', ...(call.writeIn ?? []).map(real)])})`,
+    // 아직 없는 파일은 폴더의 실제 위치로 적는다.
+    ...(call.editOnly ?? []).map((path) => `(allow file-write* (literal ${quote(join(real(dirname(path)), basename(path)))}))`),
     `(deny file-read-data ${folders(['/Users', '/Volumes', '/private/tmp', '/private/var/folders', homedir()])})`,
     `(allow file-read-data ${folders([cwd, home, ...also, ...programs])})`,
     // file-read*로 막으면 위의 file-read-data 허용이 이긴다. 있는지도 모르게 해야 Gemini가 설정을 찾다 멈추지 않는다.
-    `(deny file-read-data file-read-metadata file-test-existence ${[...new Set(hidden)].map((pattern) => `(regex #"${pattern}")`).join(' ')})`,
+    `(deny file-read-data file-read-metadata file-test-existence file-write* ${[...new Set(hidden)].map((pattern) => `(regex #"${pattern}")`).join(' ')})`,
     `(deny process-exec* ${folders(['/bin', '/sbin', '/usr/bin', '/usr/sbin', '/System'])})`,
     '(allow process-exec* (literal "/usr/bin/env"))',
     '(deny network-outbound (remote ip "localhost:*"))',
@@ -115,12 +119,14 @@ export function geminiProfile(call: Pick<ReadCall, 'cwd' | 'readAlso' | 'denyRea
 
 const TOOLS_NOTE = `[이번 실행에서 파일을 읽는 방법]
 - 글에 나오는 Read, Grep, Glob은 read_file, grep_search, glob을 뜻합니다. 이미지도 read_file로 봅니다.
-- 파일을 고치거나 명령을 실행하거나 인터넷에 접속할 수 없고, 비밀 파일은 막혀 있습니다. 막히면 돌아가지 말고 넘어가세요.
-- 이 글의 \\@는 @를 뜻합니다. 앱이 붙인 표시이니 잘못으로 지적하지 마세요.`;
+- 이 글의 \\@는 @를 뜻합니다. 앱이 붙인 표시이니 잘못으로 지적하거나 파일에 옮겨 적지 마세요.
+- `;
+const READ_ONLY = '파일을 고치거나 명령을 실행하거나 인터넷에 접속할 수 없고, 비밀 파일은 막혀 있습니다. 막히면 돌아가지 말고 넘어가세요.';
 
 function geminiPrompt(call: ReadCall): string {
   const rules = call.rulesFile ? `[지켜야 할 규칙]\n${readFileSync(call.rulesFile, 'utf8')}\n\n` : '';
-  const body = `${rules}${TOOLS_NOTE}\n\n[할 일]\n${call.prompt}\n\n[답하는 형식]\n설명이나 코드 표시 없이, 아래 JSON 스키마에 맞는 JSON 하나만 답하세요. 문장은 한국어로 씁니다.\n${JSON.stringify(call.schema)}`;
+  const note = TOOLS_NOTE + (canWrite(call) ? `글에 나오는 Edit, Write는 replace, write_file을 뜻합니다. 명령은 실행할 수 없습니다.\n- ${editNote(call)}` : READ_ONLY);
+  const body = `${rules}${note}\n\n[할 일]\n${call.prompt}\n\n[답하는 형식]\n설명이나 코드 표시 없이, 아래 JSON 스키마에 맞는 JSON 하나만 답하세요. 문장은 한국어로 씁니다.\n${JSON.stringify(call.schema)}`;
   // Gemini는 @ 뒤의 글을 파일 이름으로 보고 그 내용을 붙인다.
   return body.replace(/(?<!\\)@/g, '\\@');
 }
@@ -138,7 +144,7 @@ export function matches(schema: any, value: unknown): boolean {
   return !schema.type || typeof value === schema.type;
 }
 
-const VERBS: Record<string, string> = { read_file: '읽는 중', read_many_files: '읽는 중', glob: '파일 찾는 중', grep_search: '검색 중', list_directory: '폴더 보는 중' };
+const VERBS: Record<string, string> = { replace: '고치는 중', write_file: '쓰는 중', read_file: '읽는 중', read_many_files: '읽는 중', glob: '파일 찾는 중', grep_search: '검색 중', list_directory: '폴더 보는 중' };
 
 function describe(name: string, input: Record<string, unknown>, cwd: string): string {
   const raw = String(input.file_path ?? input.pattern ?? input.dir_path ?? '');
@@ -146,11 +152,10 @@ function describe(name: string, input: Record<string, unknown>, cwd: string): st
   return `${target.slice(0, 160)} ${VERBS[name] ?? `${name} 시도`}`.trim();
 }
 
-const HOW = '에이전트 설정에서 리뷰 모델을 Claude로 바꾸고 이어서 실행할 수도 있습니다.';
 const MESSAGES: Record<FailureReason, string> = {
   limit: 'Gemini 사용 한도에 도달했습니다.',
   paused: `Gemini 사용 한도에 도달했거나, 이 API 키로는 쓸 수 없는 모델입니다. 한도가 풀린 뒤 이어서 실행하거나 다른 모델을 골라 주세요. ${HOW}`,
-  login: `Gemini API 키가 없거나 올바르지 않습니다. ${HOW}`,
+  login: `Gemini API 키가 없거나 올바르지 않습니다. 위쪽 메뉴의 LLM 연결에서 키를 넣어 주세요. ${HOW}`,
   timeout: '정해진 시간을 넘겨 멈췄습니다.',
   idle: '오랫동안 응답이 없어 멈췄습니다.',
   cancelled: '사용자가 중지했습니다.',
@@ -158,10 +163,10 @@ const MESSAGES: Record<FailureReason, string> = {
   tools: 'Gemini가 허용하지 않은 도구를 써서 실행을 멈췄습니다.',
   other: `Gemini 실행이 실패했습니다. ${HOW}`,
 };
-const UNSUPPORTED = `이 방식으로 설치한 Gemini CLI는 쓸 수 없습니다. 터미널에서 brew install gemini-cli로 설치해 주세요. ${HOW}`;
-const MISSING = `Gemini CLI가 설치되어 있지 않습니다. ${HOW}`;
+const UNSUPPORTED = `이 방식으로 설치한 Gemini CLI는 쓸 수 없습니다. 위쪽 메뉴의 LLM 연결에서 다시 설치해 주세요. ${HOW}`;
+const MISSING = `Gemini CLI가 설치되어 있지 않습니다. 위쪽 메뉴의 LLM 연결에서 설치할 수 있습니다. ${HOW}`;
 
-function findProgram(name: string): string | undefined {
+export function findProgram(name: string): string | undefined {
   const paths = name.includes('/') ? [name] : (cleanEnv().PATH ?? '').split(delimiter).filter(Boolean).map((folder) => join(folder, name));
   return paths.find((path) => {
     try {
@@ -263,7 +268,7 @@ export async function callGemini<T>(call: ReadCall, { binary = 'gemini', key = g
     const settings = join(home, 'settings.json');
     const policy = join(home, 'policy.toml');
     writeFileSync(settings, JSON.stringify(SETTINGS));
-    writeFileSync(policy, POLICY);
+    writeFileSync(policy, policyOf(canWrite(call) ? [...TOOLS, ...EDIT_TOOLS] : TOOLS));
     const programs = [program, findProgram('node')].flatMap((path) => (path ? programFolders(path) : []));
     const finished = await runProcess({
       command: '/usr/bin/sandbox-exec',
@@ -286,6 +291,9 @@ export async function callGemini<T>(call: ReadCall, { binary = 'gemini', key = g
     if (finished.code !== 0 || result?.status !== 'success') {
       const text = `${finished.stderr}\n${result?.error?.message ?? ''}`.replaceAll(secret, '');
       if (/api key not valid|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|must specify the GEMINI_API_KEY/i.test(text)) return fail('login');
+      if (/free_tier[^\n]*limit: 0\b/i.test(text)) {
+        return { ok: false, reason: 'other', message: '연결된 Gemini API 키가 무료 키라 이 모델을 쓸 수 없습니다. aistudio.google.com에서 이 키에 결제를 연결하거나, 위쪽 메뉴의 LLM 연결에서 유료 키로 바꾸거나, 에이전트 설정에서 다른 모델을 골라 주세요.', sessionId, usage };
+      }
       if (/quota|RESOURCE_EXHAUSTED|rate limit/i.test(text)) return fail('paused');
       return fail('other', /\b\w*Error: ([^\n{]+)/.exec(text)?.[1]?.trim() ?? `종료 코드 ${finished.code}`);
     }

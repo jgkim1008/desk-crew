@@ -11,8 +11,13 @@ export const DEFAULT_SETTINGS: Settings = {
     siteUrl: '',
     jql: 'assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC',
   },
-  models: { analyze: 'sonnet', plan: 'sonnet', implement: 'sonnet', review: 'sonnet' },
-  efforts: { analyze: '', plan: '', implement: '', review: '' },
+  models: { analyze: 'sonnet', plan: 'sonnet', implement: 'sonnet', verify: '', review: 'sonnet' },
+  efforts: { analyze: '', plan: '', implement: '', verify: '', review: '' },
+  advisors: [],
+  autoAdvise: false,
+  together: { analyze: [], review: [] },
+  agents: [],
+  flow: 'fixed',
   usageStopAt: 0.95,
   maxFixAttempts: 2,
   timeouts: { stageMinutes: 40, idleMinutes: 10, commandMinutes: 20 },
@@ -111,6 +116,7 @@ export function loadSettings(dataDir: string): Settings {
     models: { ...DEFAULT_SETTINGS.models, ...saved.models },
     efforts: { ...DEFAULT_SETTINGS.efforts, ...saved.efforts },
     timeouts: { ...DEFAULT_SETTINGS.timeouts, ...saved.timeouts },
+    together: { ...DEFAULT_SETTINGS.together, ...saved.together },
   };
 }
 

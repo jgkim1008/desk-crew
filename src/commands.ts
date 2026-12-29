@@ -31,8 +31,8 @@ export const FREE_TOOLS = ['Skill', 'Task', 'Agent'];
 
 /** 화면이 대신하는 명령어. 이름은 화면(public/commands.js)과 맞춘다. */
 const BY_SCREEN: Record<string, string> = {
-  model: '모델은 위쪽 "에이전트 설정"에서 고릅니다.',
-  effort: '노력은 위쪽 "에이전트 설정"에서 고릅니다.',
+  model: '모델은 위쪽 메뉴의 "에이전트 설정"에서 고릅니다.',
+  effort: '노력은 위쪽 메뉴의 "에이전트 설정"에서 고릅니다.',
   clear: '새로 시작하려면 왼쪽 위 "새 대화"를 누르세요.',
 };
 /** 터미널 화면이나 켜 둔 대화에서만 뜻이 있거나, 이 앱이 연결하지 않는 외부 서비스가 필요한 명령어 */

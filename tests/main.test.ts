@@ -72,8 +72,12 @@ test('설치한 앱은 저장소 목록 없이 켜지고, 고친 지침을 앱 �
   const port = await freePort();
   mkdirSync(dataDir);
   writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ port }), { mode: 0o600 });
-  const inside = fileURLToPath(new URL('../agents/plan/CLAUDE.md', import.meta.url));
-  const before = readFileSync(inside, 'utf8');
+  const inside = fileURLToPath(new URL('../agents/plan/AGENTS.md', import.meta.url));
+  const original = readFileSync(inside, 'utf8');
+  // 이름을 바꾸기 전의 앱에서 고쳐 둔 지침이 이어진다.
+  const before = '# 예전에 고친 지침\n';
+  mkdirSync(join(dataDir, 'agents/plan'), { recursive: true });
+  writeFileSync(join(dataDir, 'agents/plan/CLAUDE.md'), before);
   const child = spawn(process.execPath, [MAIN, '--no-open'], { env: { ...cleanEnv(), HOME: home, DESK_CREW_APP: '/Applications/없는 앱.app' }, stdio: ['pipe', 'ignore', 'ignore'] });
   const exited = new Promise((done) => child.once('exit', done));
   try {
@@ -82,8 +86,8 @@ test('설치한 앱은 저장소 목록 없이 켜지고, 고친 지침을 앱 �
     assert.deepEqual(state.repos, []);
     const saved = await fetch(`${at}/api/guides/plan`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Autopilot': '1', Origin: at }, body: JSON.stringify({ text: '# 고친 지침', before }) });
     assert.equal(saved.status, 200, await saved.clone().text());
-    assert.equal(readFileSync(inside, 'utf8'), before, '앱 안의 파일은 그대로다');
-    assert.equal(readFileSync(join(dataDir, 'agents/plan/CLAUDE.md'), 'utf8'), '# 고친 지침\n');
+    assert.equal(readFileSync(inside, 'utf8'), original, '앱 안의 파일은 그대로다');
+    assert.equal(readFileSync(join(dataDir, 'agents/plan/AGENTS.md'), 'utf8'), '# 고친 지침\n');
     assert.equal(((await saved.json()) as any).guides.plan[0].text, '# 고친 지침');
     child.stdin!.end();
     assert.equal(await exited, 0);

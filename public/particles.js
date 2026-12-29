@@ -1,6 +1,8 @@
 // 톱밥, 먼지, 김, 불티처럼 잠깐 나타났다 사라지는 것들
 
-export const particles = [];
+export let particles = [];
+/** 무대마다 제 것을 쓴다. */
+export const useParticles = (list) => { particles = list; };
 const random = (a, b) => a + Math.random() * (b - a);
 
 export function emit(particle) {

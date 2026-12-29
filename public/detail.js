@@ -1,7 +1,10 @@
 import { api, h, toast } from './dom.js';
 import { markdown } from './markdown.js';
 import { examples, fill, LIBRARY, REPLAN, REVISE, TALK, TALK_PLAN } from './examples.js';
-import { turnView } from './talk.js';
+import { day, turnView } from './talk.js';
+import { takesView } from './compare.js';
+import { adviceBody, adviceTitle, openAdvise } from './advise.js';
+import { JOBS } from './crew.js';
 
 const STAGES = [['analyze', '분석'], ['plan', '계획'], ['implement', '구현'], ['verify', '검증'], ['review', '리뷰'], ['commit', '커밋']];
 const KIND = { code: '코드 수정', sql: 'SQL 작성', both: '코드 수정과 SQL', investigate: '조사', not_dev: '개발 아님' };
@@ -59,7 +62,7 @@ function stepper(run) {
   const finished = run.status === 'done' && run.approvedPlanVersion > 0;
   return h('ol', { class: 'steps' }, stages.map(([stage, name], index) => {
     const mark = finished || index < at || (run.status === 'awaiting_approval' && stage === 'plan') ? 'past' : index === at ? 'now' : 'next';
-    return h('li', { 'data-mark': mark, 'data-status': index === at ? run.status : undefined, 'aria-current': index === at && !finished ? 'step' : undefined }, name);
+    return h('li', { 'data-mark': mark, 'data-status': index === at ? run.status : undefined, 'aria-current': index === at && !finished ? 'step' : undefined }, stage === 'review' && run.team?.review === false ? '리뷰 생략' : name);
   }));
 }
 
@@ -72,6 +75,31 @@ function repoPicker(run, repos) {
   const element = h('fieldset', {}, h('legend', {}, '대상 저장소'), repos.map((repo, index) =>
     h('label', { class: 'check' }, boxes[index], h('span', {}, h('strong', {}, repo.id), ' ', h('span', { class: 'muted' }, repo.description)))));
   return { element, value, changed: () => boxes.some((box) => box.checked !== chosen.has(box.value)) };
+}
+
+/** 유동형에서 이번 일에 맞춰 정한 과정. 승인하기 전에 바꿀 수 있다. */
+function teamPicker(run) {
+  const { team } = run;
+  if (!team) return { element: '', value: () => undefined };
+  const key = `${run.id}/team-${run.plan.version}`;
+  const picked = drafts.get(key) ?? team;
+  // 의견을 내는 에이전트는 계획을 쓸 때 이미 일했다.
+  const choices = team.choices.filter(({ job }) => job !== 'advise');
+  const review = h('input', { type: 'checkbox', checked: picked.review });
+  const boxes = choices.map(({ id }) => h('input', { type: 'checkbox', value: id, checked: picked.agents.includes(id) }));
+  const value = () => ({ review: review.checked, agents: boxes.filter((box) => box.checked).map((box) => box.value) });
+  const change = ({ target }) => {
+    // 결과를 검토하는 에이전트는 리뷰할 때 일한다.
+    const reviewers = boxes.filter((box, index) => choices[index].job === 'review');
+    if (target === review && !review.checked) for (const box of reviewers) box.checked = false;
+    if (reviewers.includes(target) && target.checked) review.checked = true;
+    drafts.set(key, value());
+  };
+  const element = h('fieldset', { onchange: change }, h('legend', {}, '이번 일에 거칠 과정 (유동형)'),
+    team.reason && h('p', {}, team.reason),
+    h('label', { class: 'check' }, review, h('span', {}, h('strong', {}, '리뷰'), h('span', { class: 'muted' }, ' 끄면 검증 명령만 돌리고 끝냅니다. 검증 명령이 없는 파일은 직접 확인해야 합니다.'))),
+    choices.map(({ name, job }, index) => h('label', { class: 'check' }, boxes[index], h('span', {}, h('strong', {}, name), h('span', { class: 'muted' }, ` ${JOBS[job][0]}`)))));
+  return { element, value };
 }
 
 function planBody(run) {
@@ -103,8 +131,11 @@ function existingBranchWarning(run) {
     h('ul', {}, found.map((repo) => h('li', {}, `${repo.id}: ${repo.existingBranches.join(', ')}`))));
 }
 
+/** 계획을 다시 쓰면 같은 번호가 다른 질문일 수 있어 질문의 글로 구분한다. */
+const answerKey = (question) => `q-${question.id}-${question.text}`;
+
 /** 계획의 질문 칸에 적은 답 */
-export const answersOf = (run) => Object.fromEntries((run.plan?.questions ?? []).map((question) => [question.id, draft(run, `q-${question.id}`)]));
+export const answersOf = (run) => Object.fromEntries((run.plan?.questions ?? []).map((question) => [question.id, draft(run, answerKey(question))]));
 
 /** 대화 입력칸 위에 보여줄 예시 문장 */
 export function hintsFor(run) {
@@ -113,13 +144,14 @@ export function hintsFor(run) {
   return run.approvedPlanVersion && ['done', 'failed'].includes(run.status) ? reviseHints(run) : [];
 }
 
-function approval(run, { act, ask, repos }) {
+function approval(run, { act, ask, repos, demo }) {
   const { plan } = run;
   const picker = run.folder ? { element: '', value: () => [], changed: () => false } : repoPicker(run, repos);
   const answers = () => answersOf(run);
+  const team = teamPicker(run);
   const approve = async (ignoreTicketChange = false) => {
     if (picker.changed()) return toast('대상 저장소를 바꿨으면 "다시 계획"을 눌러주세요.');
-    const result = await act(`runs/${run.id}/approve`, { planVersion: plan.version, answers: answers(), ignoreTicketChange });
+    const result = await act(`runs/${run.id}/approve`, { planVersion: plan.version, answers: answers(), ignoreTicketChange, team: team.value() });
     if (result?.ticketChanged) {
       const choice = await ask('티켓이 바뀌었습니다', '계획을 쓴 뒤에 Jira 티켓이 수정됐습니다. 바뀐 내용을 반영하려면 다시 계획하세요.', [
         { label: '다시 계획', value: 'replan' }, { label: '그대로 승인', value: 'go', class: 'quiet' },
@@ -133,21 +165,29 @@ function approval(run, { act, ask, repos }) {
     if (!feedback && !picker.changed()) return toast('무엇을 바꿀지 적거나 저장소를 바꿔주세요.');
     if (await act(`runs/${run.id}/replan`, { feedback, repos: picker.value(), answers: answers() })) forget(run);
   };
+  const advise = () => {
+    if (picker.changed()) return toast('대상 저장소를 바꿨으면 "다시 계획"을 눌러주세요.');
+    return openAdvise(demo, (models) => act(`runs/${run.id}/advise`, { models, answers: answers() }));
+  };
+  const advice = run.advice?.version === plan.version ? run.advice : undefined;
   const branches = run.repos.map((repo) => repo.id);
   const wanted = field(run, 'feedback', { placeholder: '예: 모바일 화면도 같이 바꿔주세요' });
   return [
     existingBranchWarning(run),
     fold(run, `plan-${plan.version}`, run.folder ? '계획' : `계획 ${plan.version}차`, planBody(run), true),
+    advice && fold(run, `advice-${plan.version}`, adviceTitle(advice), adviceBody(advice), true),
     h('section', { class: 'decision' },
       plan.questions.map((question) => h('label', { class: 'question' },
-        h('span', {}, question.text, question.required && h('span', { class: 'tag warn' }, '답 필요')), field(run, `q-${question.id}`, { rows: 2 }))),
+        h('span', {}, question.text, question.required && h('span', { class: 'tag warn' }, '답 필요')), field(run, answerKey(question), { rows: 2 }))),
       run.folder && run.places?.length > 0 && h('div', { class: 'notice' }, h('strong', {}, '원본을 고칠 곳'), h('ul', {}, run.places.map((place) =>
         h('li', {}, h('code', {}, place.path), ` 지금 브랜치 ${place.branch || '없음'}${place.dirty ? `, 커밋하지 않은 파일 ${place.dirty}개` : ''}`)))),
+      team.element,
       h('p', { class: 'muted' }, run.folder ? '승인하면 위 파일의 원본을 바로 고칩니다. 다른 파일은 건드리지 않고, 커밋과 push는 하지 않습니다. 고친 뒤에도 되돌릴 수 있습니다.' : branches.length && ['code', 'both'].includes(run.analysis.kind)
         ? `승인하면 ${branches.join(', ')}에 새 브랜치를 만들고, 검증을 통과하면 로컬 커밋까지 합니다. push는 하지 않습니다.`
         : '승인하면 결과 파일을 만듭니다. SQL은 실행하지 않습니다.'),
       h('div', { class: 'actions' },
         h('button', { type: 'button', class: 'primary', onclick: () => approve() }, '승인하고 구현 시작'),
+        h('button', { type: 'button', onclick: advise }, advice ? '다른 AI와 한 번 더 고민' : '다른 AI와 같이 고민'),
         run.folder ? h('span', { class: 'muted' }, '바꾸고 싶은 점은 아래에 적어 보내면 계획을 다시 씁니다.') : discardButton(run, { act, ask })),
       !run.folder && fold(run, 'replan', '계획을 바꾸고 싶어요', () => [
         h('label', {}, h('span', {}, '바꿀 내용'), wanted),
@@ -309,10 +349,18 @@ function repoResults(run, context) {
 }
 
 function results(run, context) {
+  const by = run.reviewers?.length > 1 ? ` (함께 본 AI: ${run.reviewers.join(', ')})` : '';
+  const { checkup } = run;
   return [
-    run.findings.length ? h('section', { class: 'findings' }, h('h3', {}, `리뷰 지적 ${run.findings.length}건`), h('ul', {}, run.findings.map((finding) =>
-      h('li', {}, h('span', { class: 'tag', 'data-severity': finding.severity }, SEVERITY[finding.severity]), h('code', {}, `${finding.repo}/${finding.file}${finding.line ? `:${finding.line}` : ''}`), h('p', {}, finding.text)))),
-    ) : run.reviewSummary && h('p', { class: 'notice' }, `리뷰 지적 없음. ${run.reviewSummary}`),
+    checkup && (checkup.items.length > 0 || checkup.failed) && h('section', { class: 'notice checkup' },
+      h('h3', {}, checkup.failed ? '검증이 실패한 원인' : `직접 확인해 볼 것 ${checkup.items.length}개`),
+      h('p', { class: 'muted' }, checkup.failed ? '검증 에이전트가 찾아 구현 에이전트에게 알려준 내용입니다.' : '검증은 통과했지만 검사로는 확인되지 않은 것입니다. 검증 에이전트가 찾았습니다.'),
+      h('p', {}, checkup.summary),
+      h('ul', {}, checkup.items.map((item) => h('li', {}, item.path && [h('code', {}, item.path), ' '], item.text)))),
+    run.findings.length ? h('section', { class: 'findings' }, h('h3', {}, `리뷰 지적 ${run.findings.length}건${by}`), h('ul', {}, run.findings.map((finding) =>
+      h('li', {}, h('span', { class: 'tag', 'data-severity': finding.severity }, SEVERITY[finding.severity]), finding.by && h('span', { class: 'tag' }, finding.by), h('code', {}, `${finding.repo}/${finding.file}${finding.line ? `:${finding.line}` : ''}`), h('p', {}, finding.text)))),
+    ) : run.reviewSummary ? h('p', { class: 'notice' }, `리뷰 지적 없음${by}. ${run.reviewSummary}`)
+      : run.status === 'done' && run.team?.review === false && (run.files?.length || run.repos.some((repo) => repo.changedFiles.length)) && h('p', { class: 'notice' }, '작은 일로 정해 리뷰 없이 끝냈습니다.'),
     run.outputs.length ? fold(run, 'outputs', `결과 파일 ${run.outputs.length}개 (실행하지 않음)`, () => outputView(run), true) : '',
     repoResults(run, context),
     folderResults(run, context),
@@ -355,7 +403,8 @@ function permission(run, { act }) {
 
 function body(run, context) {
   const { act, repos } = context;
-  const resume = h('button', { type: 'button', class: 'primary', onclick: () => act(`runs/${run.id}/resume`, {}) }, '이어서 실행');
+  const resume = h('button', { type: 'button', class: 'primary', onclick: () => act(`runs/${run.id}/resume`, {}) }, run.advising ? '이어서 의견 받기' : run.comparing ? (run.comparing.merge === undefined ? '이어서 답 받기' : '다시 합치기') : '이어서 실행');
+  const skip = run.advising && run.plan && h('button', { type: 'button', onclick: () => act(`runs/${run.id}/skip-advice`, {}) }, '의견 없이 계획 보기');
   // 명령어는 계획 없이도 파일을 고친다.
   const worked = run.approvedPlanVersion || run.files?.length;
   switch (run.status) {
@@ -379,9 +428,9 @@ function body(run, context) {
         reviseBox(run, context, '예: 이 파일 대신 src/config.ts를 고쳐주세요')];
     case 'paused':
     case 'interrupted':
-      return [h('div', { class: 'actions' }, resume, !run.folder && discardButton(run, context)), worked ? results(run, context) : ''];
+      return [h('div', { class: 'actions' }, resume, skip, !run.folder && discardButton(run, context)), worked ? results(run, context) : ''];
     case 'failed':
-      return [h('div', { class: 'actions' }, resume, !run.folder && discardButton(run, context)),
+      return [h('div', { class: 'actions' }, resume, skip, !run.folder && discardButton(run, context)),
         run.approvedPlanVersion ? reviseBox(run, context, '예: 이 테스트는 기대값을 바꾸는 게 맞습니다') : '', worked ? results(run, context) : ''];
     case 'done': {
       if (run.folder) return worked ? results(run, context) : [];
@@ -403,6 +452,27 @@ function body(run, context) {
   }
 }
 
+/** 여러 AI에게 물은 마지막 마디. 정하기 전에는 답을 나란히 펼치고, 정한 뒤에는 고른 답만 펼친다. */
+function compareView(run, turn, { act }) {
+  const settled = !['queued', 'running'].includes(run.status);
+  const takes = turn.takes ?? [];
+  const waiting = run.status === 'running' ? (run.comparing?.models ?? []).filter((model) => !takes.some((take) => take.model === model)) : [];
+  const pick = (model) => act(`runs/${run.id}/pick`, { model });
+  const cards = () => takesView(turn, { waiting, onPick: settled && pick });
+  const wish = field(run, 'merge', { rows: 1, placeholder: '예: 첫 번째 답을 중심으로 (안 적어도 됩니다)' });
+  const merge = settled && takes.filter((take) => !take.problem && take.model !== 'merged').length > 1 && h('div', { class: 'merge' },
+    h('label', {}, h('span', {}, '어떻게 합칠까요?'), wish),
+    h('button', { type: 'button', onclick: async ({ target }) => {
+      target.disabled = true;
+      if (await act(`runs/${run.id}/merge`, { text: draft(run, 'merge') })) drafts.delete(`${run.id}/merge`);
+      else target.disabled = false;
+    } }, '하나로 합치기'));
+  const chosen = turn.picked && takes.find((take) => take.model === turn.picked);
+  return h('article', { class: 'turn' }, h('p', { class: 'turn-ask', title: day(turn.at) }, turn.ask),
+    chosen ? [h('p', { class: 'muted' }, `${chosen.name}${chosen.model === 'merged' ? '으' : '의 답으'}로 정했습니다.`), markdown(turn.answer), fold(run, `takes-${turn.at}`, '받은 답 모두 보기', () => [cards(), merge])]
+      : [cards(), merge]);
+}
+
 /** 고른 작업의 대화와 진행 상황. 이어받기와 지우기는 옆 칸(about)에 둔다. */
 export function renderDetail(root, about, run, context) {
   const { updatedAt, usage, ...visible } = run;
@@ -415,10 +485,11 @@ export function renderDetail(root, about, run, context) {
   // 계획은 아래에 자세히 나오므로 답에는 요약을 되풀이하지 않는다.
   const last = run.status === 'awaiting_approval' ? talk.slice(-1).map((turn) => ({ ...turn, answer: '' })) : talk.slice(-1);
   // 지난 대화를 이어 쓰면 앞의 말은 그 대화와 시간순으로 섞어 따로 그린다.
-  const turns = [...(run.from ? [] : talk.slice(0, -1)), ...last].map(turnView);
+  const comparing = run.comparing || talk.at(-1)?.takes?.length > 0;
+  const turns = [...(run.from ? [] : talk.slice(0, -1)).map(turnView), ...last.map((turn) => (comparing ? compareView(run, turn, context) : turnView(turn)))];
   root.replaceChildren(...[
     turns,
-    (!run.folder || (run.plan?.changes.length > 0 && !run.command)) && stepper(run),
+    (!run.folder || (run.plan?.changes.length > 0 && !run.command && !comparing)) && stepper(run),
     !(run.status === 'done' && run.answer) && h('p', { class: 'message', 'data-status': run.status }, run.message + resumeAt),
     waiting && h('p', { id: 'live', class: 'muted' }),
     run.notes.length > 0 && run.status !== 'discarded' && h('div', { class: 'notice' }, h('strong', {}, '알아둘 점'), h('ul', {}, run.notes.map((note) => h('li', {}, note)))),

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, normalize } from 'node:path';
+import { extname, join, normalize, relative } from 'node:path';
 import { SECRET_GLOBS } from './claude.ts';
 import type { ClaudeOutcome, FailureReason, ReadCall } from './claude.ts';
 import { cleanEnv, runProcess } from './process.ts';
@@ -47,6 +47,7 @@ export function codexArgs(call: ReadCall, schemaFile: string): string[] {
     [':minimal', '"read"'],
     [':workspace_roots', table([['.', '"read"'], ...deny(inside)])],
     ...(call.readAlso ?? []).map((path): [string, string] => [path, '"read"']),
+    ...[...(call.editOnly ?? []), ...(call.writeIn ?? [])].map((path): [string, string] => [path, '"write"']),
     // 기본값은 임시 폴더를 읽고 쓰게 둔다.
     ...deny(['/private/tmp', '/private/var/folders', ...anywhere]),
   ]);
@@ -78,11 +79,76 @@ const TOOLS_NOTE = `[이번 실행에서 파일을 읽는 방법]
 - 파일은 셸 명령(rg, sed, cat, ls)으로 읽습니다. 글에 나오는 Read, Grep, Glob은 이것을 뜻합니다.
 - 이미지는 view_image로 봅니다.
 - 읽는 데 필요한 명령만 실행합니다. 빌드, 테스트, git은 실행하지 않습니다.
-- 파일을 고치거나 인터넷에 접속할 수 없고, 비밀 파일은 막혀 있습니다. 막히면 돌아가지 말고 넘어가세요.`;
+- `;
+const READ_ONLY = '파일을 고치거나 인터넷에 접속할 수 없고, 비밀 파일은 막혀 있습니다. 막히면 돌아가지 말고 넘어가세요.';
 
-function codexPrompt(call: ReadCall): string {
+/** 고칠 수 있는 파일을 알려준다. 막는 일은 샌드박스가 한다. */
+export function editNote(call: Pick<ReadCall, 'cwd' | 'editOnly' | 'writeIn'>): string {
+  const name = (path: string) => `  - ${relative(call.cwd, path)}`;
+  return `아래 파일만 만들거나 고칠 수 있습니다. 다른 파일을 쓰거나 파일을 지우고 옮기는 일은 막혀 있습니다. 막히면 돌아가지 말고 답에 적으세요.
+${[...(call.editOnly ?? []).map(name), ...(call.writeIn ?? []).map((path) => `${name(path)}/ 안의 새 파일`)].join('\n')}
+- 인터넷에 접속할 수 없고, 비밀 파일은 막혀 있습니다.`;
+}
+/**
+ * Codex는 `[id]`처럼 규칙 글자가 든 이름에 쓰기를 허락하지 못한다. 그런 파일은 임시 폴더의 사본을 고치게 하고, 끝나면 앱이 제자리에 넣는다.
+ */
+interface StandIn {
+  path: string;
+  copy: string;
+  /** 사본을 만들 때의 내용. 없던 파일이면 비어 있다 */
+  before?: Buffer;
+}
+const contents = (path: string) => (lstatSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path) : undefined);
+const same = (a?: Buffer, b?: Buffer) => (a && b ? a.equals(b) : a === b);
+
+function standIns(call: ReadCall, folder: string): StandIn[] {
+  return (call.editOnly ?? []).filter((path) => /[*?[\]{}]/.test(path)).map((path, index) => {
+    const copy = join(folder, `${index + 1}${extname(path)}`);
+    const before = contents(path);
+    if (before) writeFileSync(copy, before);
+    return { path, copy, before };
+  });
+}
+
+export const canWrite = (call: Pick<ReadCall, 'editOnly' | 'writeIn'>) => Boolean(call.editOnly?.length || call.writeIn?.length);
+
+/** 고친 사본만 제자리에 넣는다. 그 사이 사용자가 저장한 파일은 덮어쓰지 않고 돌려준다. */
+function putBack(copies: StandIn[]): string[] {
+  const kept: string[] = [];
+  for (const { path, copy, before } of copies) {
+    // 사본을 링크로 바꿔 놓았으면 파일이 아니므로 넣지 않는다.
+    const after = contents(copy);
+    if (!after || same(after, before)) continue;
+    if (same(contents(path), before)) writeFileSync(path, after);
+    else kept.push(path);
+  }
+  return kept;
+}
+
+function codexPrompt(call: ReadCall, copies: StandIn[]): string {
   const rules = call.rulesFile ? `[지켜야 할 규칙]\n${readFileSync(call.rulesFile, 'utf8')}\n\n` : '';
-  return `${rules}${TOOLS_NOTE}\n\n[할 일]\n${call.prompt}`;
+  const note = TOOLS_NOTE + (canWrite(call) ? `파일은 apply_patch로 고칩니다. sed -i처럼 임시 파일을 만드는 명령은 막혀 있습니다.\n- ${editNote(call)}` : READ_ONLY);
+  const moved = copies.length ? `\n- 아래 파일은 이름 때문에 제자리에서 고칠 수 없습니다. 화살표 뒤의 사본을 고치거나 만들면 앱이 제자리에 넣습니다.\n${copies.map(({ path, copy }) => `  - ${relative(call.cwd, path)} → ${copy}`).join('\n')}` : '';
+  return `${rules}${note}${moved}\n\n[할 일]\n${call.prompt}`;
+}
+
+/** Codex는 빠져도 되는 항목을 받지 않는다. 대신 비워 둘 수 있게 바꾼다. */
+export function strictSchema(schema: any): any {
+  if (schema.type === 'array' && schema.items) return { ...schema, items: strictSchema(schema.items) };
+  if (schema.type !== 'object' || !schema.properties) return schema;
+  const needed = new Set(schema.required ?? []);
+  const properties = Object.fromEntries(Object.entries<any>(schema.properties).map(([name, inner]) => {
+    const strict = strictSchema(inner);
+    return [name, needed.has(name) ? strict : { ...strict, type: [strict.type, 'null'] }];
+  }));
+  return { ...schema, properties, required: Object.keys(properties) };
+}
+
+/** 비워 둔 항목을 없던 것으로 되돌린다. */
+function withoutNulls(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutNulls);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).filter(([, inner]) => inner !== null).map(([name, inner]) => [name, withoutNulls(inner)]));
 }
 
 /** 셸을 부르는 앞부분을 떼고 명령만 짧게 보여준다. 읽은 내용은 남기지 않는다. */
@@ -91,11 +157,12 @@ export function describeCommand(command: string): string {
   return `${inner.replace(/\s+/g, ' ').slice(0, 160)} 실행 중`;
 }
 
-const HOW = '에이전트 설정에서 리뷰 모델을 Claude로 바꾸고 이어서 실행할 수도 있습니다.';
+/** 단계를 통째로 맡겼을 때만 맞는 안내 */
+export const HOW = '에이전트 설정에서 이 단계의 모델을 Claude로 바꾸고 이어서 실행할 수도 있습니다.';
 const MESSAGES: Record<FailureReason, string> = {
   limit: 'Codex 사용 한도에 도달했습니다.',
   paused: `Codex 사용 한도에 도달했습니다. 한도가 풀린 뒤 이어서 실행해 주세요. ${HOW}`,
-  login: `Codex 로그인이 필요합니다. 터미널에서 codex login을 실행해 주세요. ${HOW}`,
+  login: `Codex 로그인이 필요합니다. 위쪽 메뉴의 LLM 연결을 눌러 로그인해 주세요. ${HOW}`,
   timeout: '정해진 시간을 넘겨 멈췄습니다.',
   idle: '오랫동안 응답이 없어 멈췄습니다.',
   cancelled: '사용자가 중지했습니다.',
@@ -103,7 +170,7 @@ const MESSAGES: Record<FailureReason, string> = {
   tools: 'Codex가 허용하지 않은 도구를 써서 실행을 멈췄습니다.',
   other: `Codex 실행이 실패했습니다. ${HOW}`,
 };
-const MISSING = `Codex가 설치되어 있지 않습니다. ${HOW}`;
+const MISSING = `Codex가 설치되어 있지 않습니다. 위쪽 메뉴의 LLM 연결에서 설치할 수 있습니다. ${HOW}`;
 
 export async function callCodex<T>(call: ReadCall, binary = 'codex'): Promise<ClaudeOutcome<T>> {
   let sessionId = '';
@@ -129,7 +196,12 @@ export async function callCodex<T>(call: ReadCall, binary = 'codex'): Promise<Cl
       usage.outputTokens += event.usage?.output_tokens ?? 0;
     } else if (event.type === 'turn.failed' || event.type === 'error') problem = String(event.error?.message ?? event.message ?? '');
     // Codex에 들어 있는 목록 조회도 mcp_tool_call로 나온다.
-    else if (['file_change', 'web_search'].includes(item.type) || (item.type === 'mcp_tool_call' && item.server !== 'codex')) {
+    else if (item.type === 'file_change' && canWrite(call)) {
+      if (event.type === 'item.completed') for (const change of item.changes ?? []) {
+        const path = copies.find(({ copy }) => copy === change.path)?.path ?? String(change.path);
+        call.onActivity?.('tool', `${relative(call.cwd, path).slice(0, 160)} 고치는 중`);
+      }
+    } else if (['file_change', 'web_search'].includes(item.type) || (item.type === 'mcp_tool_call' && item.server !== 'codex')) {
       problem = item.type;
       kill('tools');
     } else if (event.type === 'item.started' && item.type === 'command_execution') call.onActivity?.('tool', describeCommand(String(item.command)));
@@ -137,23 +209,29 @@ export async function callCodex<T>(call: ReadCall, binary = 'codex'): Promise<Cl
     else if (event.type === 'item.completed' && item.type === 'agent_message') answer = String(item.text ?? '');
   };
 
-  const folder = mkdtempSync(join(tmpdir(), 'desk-crew-codex-'));
+  let copies: StandIn[] = [];
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), 'desk-crew-codex-')));
   const schemaFile = join(folder, 'schema.json');
   try {
-    writeFileSync(schemaFile, JSON.stringify(call.schema));
+    writeFileSync(schemaFile, JSON.stringify(strictSchema(call.schema)));
+    copies = standIns(call, folder);
+    const originals = copies.map(({ path }) => path);
+    const allowed = { ...call, editOnly: call.editOnly && [...call.editOnly.filter((path) => !originals.includes(path)), ...copies.map(({ copy }) => copy)] };
     const finished = await runProcess({
       command: binary,
-      args: codexArgs(call, schemaFile),
+      args: codexArgs(allowed, schemaFile),
       cwd: call.cwd,
       env: cleanEnv(),
-      stdin: codexPrompt(call),
+      stdin: codexPrompt(call, copies),
       timeoutMs: call.timeoutMs,
       idleMs: call.idleMs,
       signal: call.signal,
       onLine,
       onStart: call.onStart,
     });
+    const kept = putBack(copies);
     if (finished.killed) return fail(finished.killed as FailureReason, finished.killed === 'tools' ? problem : '');
+    if (kept.length) return { ok: false, reason: 'other', message: `Codex가 고치는 동안 다른 곳에서도 저장한 파일이라 Codex가 고친 내용을 넣지 않았습니다. 이어서 실행하면 지금 내용에서 다시 고칩니다: ${kept.map((path) => relative(call.cwd, path)).join(', ')}`, sessionId: '', usage };
     if (finished.code !== 0 || !finishedTurn) {
       const text = problem || finished.stderr.trim().split('\n').at(-1) || `종료 코드 ${finished.code}`;
       if (/not logged in|codex login|log ?in again|sign in again|unauthorized|\b401\b/i.test(text)) return fail('login');
@@ -166,7 +244,7 @@ export async function callCodex<T>(call: ReadCall, binary = 'codex'): Promise<Cl
     } catch {
       return fail('format');
     }
-    return data && typeof data === 'object' ? { ok: true, data: data as T, sessionId, usage } : fail('format');
+    return data && typeof data === 'object' ? { ok: true, data: withoutNulls(data) as T, sessionId, usage } : fail('format');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: false, reason: 'login', message: MISSING, sessionId, usage };
     throw error;

@@ -1,3 +1,4 @@
+import { oldTakes } from './compare.js';
 import { api, h } from './dom.js';
 import { markdown } from './markdown.js';
 
@@ -8,8 +9,8 @@ let past = { id: '', turns: [] };
 export const day = (at) => (at ? new Date(at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '');
 
 /** 내가 한 말과 Claude의 답 한 마디 */
-export const turnView = ({ at, ask, answer }) =>
-  h('article', { class: 'turn' }, h('p', { class: 'turn-ask', title: day(at) }, ask), answer && markdown(answer));
+export const turnView = (turn) =>
+  h('article', { class: 'turn' }, h('p', { class: 'turn-ask', title: day(turn.at) }, turn.ask), turn.answer && markdown(turn.answer), turn.takes?.length > 0 && oldTakes(turn));
 
 export function clearPast(id = '') {
   past = { id, turns: [], loading: Boolean(id) };

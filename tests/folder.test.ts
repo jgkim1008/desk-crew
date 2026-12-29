@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { DEFAULT_SETTINGS } from '../src/config.ts';
-import { createDemoRepos, DemoTickets, FAKE_CLAUDE } from '../src/demo/demo.ts';
+import { createDemoRepos, DemoTickets, FAKE_ADVISOR, FAKE_CLAUDE } from '../src/demo/demo.ts';
 import { editablePath, findPlaces, findRepos, Folders, ruleFiles } from '../src/folder.ts';
 import { Pipeline } from '../src/pipeline.ts';
 import { cleanEnv } from '../src/process.ts';
@@ -21,11 +21,12 @@ function setup() {
   const repos = createDemoRepos(folder);
   write(folder, 'memo.txt', '메모\n');
   const store = new Store(dataDir);
+  const settings = structuredClone(DEFAULT_SETTINGS);
   const build = (from = store) =>
-    new Pipeline({ store: from, settings: structuredClone(DEFAULT_SETTINGS), repos, tickets: new DemoTickets(), dataDir, env: cleanEnv(), claudeBinary: FAKE_CLAUDE });
+    new Pipeline({ store: from, settings, codexBinary: FAKE_ADVISOR, repos, tickets: new DemoTickets(), dataDir, env: cleanEnv(), claudeBinary: FAKE_CLAUDE });
   const web = join(folder, 'demo-web');
   const read = (path: string) => readFileSync(join(web, 'src', path), 'utf8');
-  return { root, dataDir, folder, repos, store, build, pipeline: build(), web, read };
+  return { root, dataDir, folder, repos, settings, store, build, pipeline: build(), web, read };
 }
 const status = (run: Run, expected: RunStatus) => assert.equal(run.status, expected, run.message);
 
@@ -68,6 +69,57 @@ test('승인한 뒤에만 원본을 고치고 커밋과 브랜치는 그대로 �
   assert.equal(read('old.txt'), '쓰지 않는 파일\n');
   assert.equal(existsSync(join(web, 'src/added.txt')), false);
   await assert.rejects(context.pipeline.undo(run.id), /되돌릴 파일이 없습니다/);
+});
+
+test('유동형이면 폴더 작업도 작은 일은 리뷰 없이 끝내고, 답만 하는 요청에는 과정을 정하지 않는다', async () => {
+  const context = setup();
+  context.settings.flow = 'flexible';
+  const run = await toApproval(context, '문구를 바꿔줘');
+  assert.equal(run.team!.review, false);
+  await finish(context, run);
+  status(run, 'done');
+  assert.deepEqual([run.reviewSummary, run.sessions?.review], ['', undefined]);
+  await context.pipeline.say(run.id, { text: '어디를 고쳤어?', answers: {} });
+  await context.pipeline.idle();
+  assert.ok(run.answer && !run.team);
+});
+
+test('폴더 작업의 계획에도 의견을 받고, 답만 하는 요청에는 받지 않는다', async () => {
+  const context = setup();
+  Object.assign(context.settings, { advisors: ['codex'], autoAdvise: true });
+  const run = await toApproval(context, '문구를 바꿔줘');
+  assert.deepEqual([run.plan!.version, run.advice!.version, run.advice!.opinions[0].points[0].adopted, run.plan!.changes.length], [1, 1, true, 3]);
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  await context.pipeline.idle();
+  assert.deepEqual([run.status, run.plan!.version, run.advice!.version, run.talk?.length ?? 1], ['awaiting_approval', 2, 2, 1]);
+  await finish(context, run);
+  status(run, 'done');
+  assert.equal(context.read('page.txt').includes('고친 내용'), true);
+
+  const question = await context.pipeline.startRequest('이 폴더는 무엇이야?', context.folder);
+  await context.pipeline.idle();
+  status(question, 'done');
+  assert.equal(question.advice, undefined);
+});
+
+test('폴더 작업의 구현도 다른 회사의 AI가 승인한 파일만 고치고, 되돌리면 처음과 같다', async () => {
+  const context = setup();
+  const run = await toApproval(context, '문구를 바꿔줘 [demo:secret]');
+  const codex = join(context.root, 'codex');
+  const answer = { summary: '고쳤습니다', deletes: [{ path: 'demo-web/src/old.txt' }], renames: [], notes: [], moreFiles: [] };
+  const events = [{ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(answer) } }, { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }];
+  writeFileSync(codex, `#!/bin/bash\ncat > /dev/null\nprintf '%s\\n' "$@" > '${context.root}/args'\necho '고친 내용' >> demo-web/src/page.txt\n${events.map((event) => `echo '${JSON.stringify(event)}'`).join('\n')}\n`, { mode: 0o755 });
+  context.settings.models.implement = 'codex';
+  const pipeline = new Pipeline({ store: context.store, settings: context.settings, codexBinary: codex, repos: context.repos, tickets: new DemoTickets(), dataDir: context.dataDir, env: cleanEnv(), claudeBinary: FAKE_CLAUDE });
+  const before = context.read('page.txt');
+  await pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await pipeline.idle();
+  status(run, 'done');
+  const allowed = [...readFileSync(join(context.root, 'args'), 'utf8').matchAll(/"([^"]+)"="write"/g)].map((match) => match[1]).sort();
+  assert.deepEqual(allowed, ['added.txt', 'old.txt', 'page.txt'].map((name) => join(context.web, 'src', name)));
+  assert.deepEqual([context.read('page.txt'), existsSync(join(context.web, 'src/old.txt'))], [`${before}고친 내용\n`, false]);
+  await pipeline.undo(run.id);
+  assert.deepEqual([context.read('page.txt'), context.read('old.txt')], [before, '쓰지 않는 파일\n']);
 });
 
 test('목록에서 지워도 사용자의 폴더와 고친 파일은 남는다', async () => {

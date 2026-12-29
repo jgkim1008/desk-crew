@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { DEFAULT_SETTINGS } from '../src/config.ts';
-import { createDemoRepos, DemoTickets, FAKE_CLAUDE } from '../src/demo/demo.ts';
+import { createDemoRepos, DemoTickets, FAKE_ADVISOR, FAKE_CLAUDE } from '../src/demo/demo.ts';
 import { commitMessage, Pipeline } from '../src/pipeline.ts';
 import { cleanEnv } from '../src/process.ts';
+import { readGuide } from '../src/rules.ts';
 import { Store } from '../src/store.ts';
 import type { RepoConfig, Run, RunStatus } from '../src/types.ts';
 import { sh, temporary } from './helpers.ts';
@@ -377,6 +378,331 @@ test('리뷰를 Gemini에 맡긴다', async () => {
   await context.pipeline.idle();
   status(run, 'done');
   assert.deepEqual([run.reviewSummary, run.sessions?.review], ['Gemini 검토', undefined]);
+});
+
+/** 계획에 의견을 내는 가짜 Codex. 받은 글을 남긴다. */
+function advisor(context: ReturnType<typeof setup>, ...lines: object[]) {
+  writeFileSync(context.codexBinary, `#!/bin/bash\ncat > '${context.root}/asked'\n${lines.map((line) => `echo '${JSON.stringify(line)}'`).join('\n')}\n`);
+  chmodSync(context.codexBinary, 0o755);
+}
+const spoken = (data: object) => [{ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(data) } }, { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }];
+const opinion = { summary: '하나가 빠졌습니다.', points: [{ kind: 'missing', path: 'demo-web/src/page.txt', text: '다른 화면도 확인' }, { kind: 'better', path: '', text: '파일을 나누지 않기' }] };
+
+test('계획 초안에 다른 AI의 의견을 받아 맞는 것만 반영하고 이유를 남긴다', async () => {
+  const context = setup('문구 변경');
+  const run = await toApproval(context);
+  await assert.rejects(context.pipeline.advise(run.id, { models: ['opus'], answers: {} }), /골라주세요/);
+  await assert.rejects(context.pipeline.advise(run.id, { models: [], answers: {} }), /골라주세요/);
+  advisor(context, ...spoken(opinion));
+  const steps = run.plan!.steps.length;
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  const [first, second] = run.advice!.opinions[0].points;
+  assert.deepEqual([run.plan!.version, run.advice!.version, run.plan!.steps.length], [2, 2, steps + 1]);
+  assert.deepEqual([first.adopted, second.adopted, Boolean(second.reason), run.advising], [true, false, true, undefined]);
+  assert.equal(Object.hasOwn(run.plan!, 'decisions'), false);
+  const asked = readFileSync(join(context.root, 'asked'), 'utf8');
+  assert.ok(asked.includes('[계획 초안]') && asked.includes('문구 변경'));
+  await context.pipeline.approve(run.id, { planVersion: 2, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+});
+
+/** 받은 글에 든 말에 따라 다르게 답하는 가짜 Codex. 답은 앞에 적은 것이 먼저다. run은 답하기 전에 실행할 셸 명령이다. */
+function codexFor(context: ReturnType<typeof setup>, ...answers: { when: string; data: object; run?: string }[]) {
+  writeFileSync(context.codexBinary, `#!/bin/bash\nasked=$(cat)\nprintf '%s\\n' "$@" >> '${context.root}/args'\nprintf '%s\\n=====\\n' "$asked" >> '${context.root}/asked'\n${answers.map(({ when, data, run }, index) => `${index ? 'el' : ''}if [[ "$asked" == *'${when}'* ]]; then\n${run ?? ':'}\n${spoken(data).map((line) => `echo '${JSON.stringify(line)}'`).join('\n')}`).join('\n')}\nfi\n`);
+  chmodSync(context.codexBinary, 0o755);
+}
+/** 사용자가 만든 에이전트 */
+function hire(context: ReturnType<typeof setup>, name: string, job: 'advise' | 'edit' | 'review', model = 'codex') {
+  const id = `my-${context.settings.agents.length}`;
+  mkdirSync(join(context.dataDir, 'agents', id), { recursive: true });
+  writeFileSync(join(context.dataDir, 'agents', id, 'AGENTS.md'), `${name} 지침입니다.`);
+  context.settings.agents.push({ id, name, job, model, effort: '', on: true });
+}
+const written = { summary: '고쳤습니다', deletes: [], renames: [], notes: [], commits: [{ repo: 'demo-web', title: 'DEMO-1 Codex가 고침', body: '' }] };
+
+test('구현을 Codex에 맡기면 승인한 파일만 쓰게 하고 커밋까지 간다', async () => {
+  const context = setup('문구 변경');
+  context.settings.models.implement = 'codex';
+  const run = await toApproval(context);
+  const [file] = run.plan!.changes;
+  codexFor(context, { when: '', data: written, run: `echo '변경' >> '${file.repo}/${file.path}'` });
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  const args = readFileSync(join(context.root, 'args'), 'utf8');
+  const allowed = [...args.matchAll(/"([^"]+)"="write"/g)].map((match) => match[1]);
+  assert.deepEqual(allowed.sort(), [...run.plan!.changes.map((change) => join(run.repos[0].worktree, change.path)), join(run.workspace, '_output')].sort());
+  assert.deepEqual([run.repos[0].commits.length, run.repos[0].changedFiles, run.sessions?.implement], [1, [file.path], undefined]);
+});
+
+test('다른 회사의 AI도 Claude와 똑같은 지침과 규칙을 받는다', async () => {
+  const context = setup('문구 변경');
+  context.settings.models.implement = 'codex';
+  codexFor(context, { when: '', data: written });
+  const run = await toApproval(context);
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  // Claude에게는 이 파일을 그대로 붙인다.
+  const rules = readFileSync(join(context.dataDir, 'runs', run.id, 'rules.md'), 'utf8');
+  assert.ok([readGuide('common'), '# demo-web 규칙'].every((text) => rules.includes(text)));
+  const asked = readFileSync(join(context.root, 'asked'), 'utf8');
+  assert.ok(asked.includes(rules) && asked.includes(readGuide('implement')));
+});
+
+test('Codex가 링크를 만들면 따라가지 않고 지운 뒤 멈춘다', async () => {
+  const context = setup('문구 변경');
+  context.settings.models.implement = 'codex';
+  const secret = join(context.root, 'outside');
+  mkdirSync(secret);
+  writeFileSync(join(secret, 'key.txt'), 'TOP SECRET');
+  const run = await toApproval(context);
+  const [file] = run.plan!.changes;
+  codexFor(context, { when: '', data: written, run: `rm '${file.repo}/${file.path}'; ln -s '${secret}/key.txt' '${file.repo}/${file.path}'; ln -s '${secret}' _output/link` });
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'failed');
+  assert.match(run.message, /링크를 만들어/);
+  assert.equal(readFileSync(join(secret, 'key.txt'), 'utf8'), 'TOP SECRET');
+  assert.deepEqual([readdirSync(join(run.workspace, '_output')), readFileSync(join(run.repos[0].worktree, file.path), 'utf8').includes('SECRET')], [[], false]);
+});
+
+test('리뷰를 여럿이 보면 누가 찾았는지 남기고, 하나가 실패해도 끝까지 간다', async () => {
+  const context = setup('문구 변경');
+  const finding = (text: string) => ({ summary: '봤습니다', findings: [{ severity: 'high', repo: 'demo-web', file: 'src/page.txt', line: 1, text }] });
+  context.settings.together.review = ['codex', 'gemini'];
+  hire(context, '보안 점검', 'review');
+  hire(context, '꺼 둔 것', 'review');
+  context.settings.agents[1].on = false;
+  const run = await toApproval(context);
+  codexFor(context, { when: '보안 점검 지침입니다', data: finding('권한 확인이 없음') }, { when: '리뷰 에이전트', data: finding('문구가 다름') });
+  writeFileSync(context.gemini.binary, '#!/usr/bin/env node\nprocess.exit(3);\n');
+  chmodSync(context.gemini.binary, 0o755);
+  // 화면은 누구에게 물었고 답이 왔는지를 이 기록으로 보여준다.
+  const seen = new Set<string>();
+  context.store.on('run', () => run.asked?.forEach(({ llm, name, stage, state }) => seen.add([stage, llm, name, state].join(' '))));
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.deepEqual([...seen].sort(), ['review codex Codex answered', 'review codex Codex waiting', 'review codex 보안 점검 answered', 'review codex 보안 점검 waiting', 'review gemini Gemini failed', 'review gemini Gemini waiting']);
+  assert.equal(run.asked, undefined);
+  assert.deepEqual(run.reviewers, ['Claude', 'Codex', '보안 점검']);
+  assert.deepEqual(run.findings.filter((item) => item.by !== 'Claude').map((item) => [item.by, item.text]), [['Codex', '문구가 다름'], ['보안 점검', '권한 확인이 없음']]);
+  assert.ok(run.notes.some((note) => note.startsWith('Gemini의 의견은 받지 못했습니다')));
+  assert.deepEqual(run.helpers, []);
+});
+
+test('분석을 함께 본 AI가 다르게 판단하면 알려주고 사용자가 정하게 한다', async () => {
+  const context = setup('문구 변경');
+  context.settings.together.analyze = ['codex'];
+  codexFor(context, { when: '', data: { kind: 'both', reason: 'SQL도 필요', branchSlug: 'x', repos: [{ id: 'demo-web', reason: '화면' }, { id: 'demo-api', reason: 'API도 바뀜' }, { id: '없는-저장소', reason: '' }] } });
+  const run = await toApproval(context);
+  assert.deepEqual(run.repos.map((repo) => repo.id), ['demo-web']);
+  assert.deepEqual(run.notes, ['Codex는 이 일을 "코드 수정과 SQL 작성"(으)로 봤습니다. SQL도 필요', 'Codex는 demo-api 저장소도 필요하다고 봤습니다. API도 바뀜']);
+});
+
+test('파일을 고치는 에이전트는 구현 뒤에 계획의 파일만 고치고, 계획할 때 미리 알려준다', async () => {
+  const context = setup('문구 변경');
+  context.settings.models.plan = 'codex';
+  hire(context, '번역', 'edit');
+  const change = { repo: 'demo-web', path: 'src/page.txt', action: 'modify', why: '' };
+  const plan = { summary: '계획', confirmedFacts: [], assumptions: [], questions: [], unreadable: [], changes: [change], steps: [], verification: [], ruleObligations: [], deployOrder: [], risks: [] };
+  codexFor(context, { when: '번역" 에이전트입니다', data: { summary: '번역했습니다', notes: ['영어만 넣음'] }, run: "echo 'translated' >> demo-web/src/page.txt" }, { when: '', data: plan });
+  const run = await toApproval(context);
+  assert.match(readFileSync(join(context.root, 'asked'), 'utf8'), /이어서 파일을 고치는 에이전트[^]*번역: 번역 지침입니다/);
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.ok(readFileSync(join(run.repos[0].worktree, 'src/page.txt'), 'utf8').includes('translated'));
+  assert.ok(run.notes.includes('번역: 영어만 넣음'));
+});
+
+test('유동형이면 작은 일은 리뷰를 건너뛰고 필요한 에이전트만 부르며, 승인할 때 바꿀 수 있다', async () => {
+  const context = setup('문구 변경 [demo:pick:번역]');
+  context.settings.flow = 'flexible';
+  context.settings.models.verify = 'codex';
+  hire(context, '번역', 'edit');
+  hire(context, '보안', 'review');
+  hire(context, '쿼리', 'advise');
+  codexFor(context, { when: '번역" 에이전트입니다', data: { summary: '번역했습니다', notes: [] } }, { when: '보안" 에이전트입니다', data: { summary: '봤습니다', findings: [] } });
+  const run = await toApproval(context);
+  assert.equal(run.advice, undefined);
+  assert.deepEqual([run.team!.review, run.team!.agents, run.team!.choices.map(({ name }) => name)], [false, ['my-0'], ['번역', '보안', '쿼리']]);
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  const asked = () => readFileSync(join(context.root, 'asked'), 'utf8');
+  assert.match(asked(), /번역" 에이전트입니다/);
+  assert.doesNotMatch(asked(), /보안" 에이전트입니다/);
+  assert.deepEqual([run.repos[0].verdict, run.repos[0].commits.length, run.reviewSummary, run.sessions?.review, run.checkup], ['pass', 1, '', undefined, undefined]);
+
+  // 끝난 뒤 더 고치면 작은 일이라고 볼 수 없어 리뷰한다.
+  await context.pipeline.revise(run.id, '더 고쳐 주세요');
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.ok(run.team!.review && run.reviewSummary);
+
+  context.tickets.bodies.set('DEMO-2', '문구 변경');
+  const other = await context.pipeline.start('DEMO-2');
+  await context.pipeline.idle();
+  // 검토할 에이전트를 고르면 리뷰도 켜진다. 모르는 에이전트는 무시한다.
+  await context.pipeline.approve(other.id, { planVersion: 1, answers: {}, team: { review: false, agents: ['my-1', 'none'] } });
+  await context.pipeline.idle();
+  assert.deepEqual([other.team!.review, other.team!.agents, other.reviewers], [true, ['my-1'], ['Claude', '보안']]);
+});
+
+test('유동형이어도 파일이 많거나 SQL이 있으면 리뷰하고, 고정형으로 돌리면 모두 거친다', async () => {
+  const context = setup('문구 변경');
+  context.settings.flow = 'flexible';
+  context.settings.models.plan = 'codex';
+  const change = (path: string) => ({ repo: 'demo-web', path, action: 'create', why: '' });
+  const plan = { summary: '계획', confirmedFacts: [], assumptions: [], questions: [], unreadable: [], steps: [], verification: [], ruleObligations: [], queryPerformance: '', deployOrder: [], risks: [], changes: ['a', 'b', 'c', 'd'].map(change) };
+  codexFor(context, { when: '', data: { ...plan, team: { review: false, agents: [], reason: '작은 일입니다.' } } });
+  const run = await toApproval(context);
+  assert.deepEqual([run.team!.review, run.team!.reason], [true, '작은 일입니다. 고칠 파일이 4개라 리뷰도 합니다.']);
+  assert.ok(!('team' in run.plan!));
+  context.settings.flow = 'fixed';
+  context.settings.models.plan = 'sonnet';
+  await context.pipeline.replan(run.id, { feedback: '다시', repos: ['demo-web'], answers: {} });
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  assert.equal(run.team, undefined);
+});
+
+test('의견을 내는 에이전트를 만들면 계획마다 의견을 받고, 지침이 없어지면 알려준다', async () => {
+  const context = setup('문구 변경');
+  hire(context, '쿼리 점검', 'advise');
+  hire(context, '사라진 것', 'advise');
+  rmSync(join(context.dataDir, 'agents', 'my-1'), { recursive: true });
+  codexFor(context, { when: '쿼리 점검 지침입니다', data: opinion });
+  const run = await toApproval(context);
+  const [first, second] = run.advice!.opinions;
+  assert.deepEqual([first.name, first.points[0].adopted, second.name, second.points.length], ['쿼리 점검', true, '사라진 것', 0]);
+  assert.match(second.problem!, /지침 파일이 없/);
+});
+
+test('검증 에이전트가 실패의 원인을 구현에 넘기고, 통과하면 확인되지 않은 것을 알려준다', async () => {
+  const context = setup('[demo:two-repos] [demo:fail-once]');
+  context.settings.models.verify = 'codex';
+  codexFor(context, { when: '실패했습니다. 원인을', data: { summary: '원인', items: [{ path: 'demo-web/src/page.txt', text: '빈 줄' }] } }, { when: '통과했습니다. 확인되지', data: { summary: '화면은 못 봄', items: [{ path: '', text: '버튼을 눌러 보기' }] } });
+  const run = await toApproval(context);
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.deepEqual([run.fixAttempts, run.failureLog, run.checkup], [1, '', { failed: false, by: 'Codex', summary: '화면은 못 봄', items: [{ path: '', text: '버튼을 눌러 보기' }] }]);
+  const asked = readFileSync(join(context.root, 'asked'), 'utf8').split('=====');
+  assert.equal(asked.filter((text) => text.includes('실패했습니다. 원인을')).length, 1);
+  assert.match(asked[0], /\[새로 생긴 실패\]\n[^]*\[변경 내용\]\n[^]*diff/);
+  assert.match(context.store.activities(run.id).map((item) => item.text).join('\n'), /검증 에이전트에게 맡겼습니다/);
+});
+
+test('검증 에이전트가 답하지 못해도 검증 결과대로 진행한다', async () => {
+  const context = setup('문구 변경');
+  context.settings.models.verify = 'codex';
+  const run = await toApproval(context);
+  codexFor(context, { when: '', data: { summary: '목록이 없음' } });
+  await context.pipeline.approve(run.id, { planVersion: 1, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
+  assert.equal(run.checkup, undefined);
+  assert.ok(run.notes.some((note) => note.startsWith('검증 에이전트의 답을 받지 못했습니다')));
+});
+
+test('의견을 받지 못해도 초안을 그대로 승인할 수 있고, 켜 두면 자동으로 받는다', async () => {
+  const context = setup('문구 변경');
+  Object.assign(context.settings, { advisors: ['codex', 'gemini'], autoAdvise: true });
+  advisor(context, { type: 'turn.failed', error: { message: 'usage limit' } });
+  context.gemini.binary = FAKE_ADVISOR;
+  const run = await toApproval(context);
+  const [codex, gemini] = run.advice!.opinions;
+  assert.deepEqual([run.plan!.version, run.advice!.version, codex.name, gemini.name, gemini.points[0].adopted], [1, 1, 'Codex', 'Gemini', true]);
+  assert.match(codex.problem!, /사용 한도/);
+  assert.doesNotMatch(codex.problem!, /모델을 Claude로 바꾸고/);
+
+  context.settings.advisors = ['codex'];
+  await context.pipeline.replan(run.id, { feedback: '다시', repos: ['demo-web'], answers: {} });
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  assert.deepEqual([run.plan!.version, run.advice!.opinions.length], [2, 1]);
+});
+
+test('의견을 기다리다 중지하면 의견 없이 돌아가거나 이어서 다시 받는다', async () => {
+  const context = setup('문구 변경');
+  const run = await toApproval(context);
+  writeFileSync(context.codexBinary, `#!/bin/bash\ntouch '${context.root}/waiting'\nsleep 60\n`);
+  chmodSync(context.codexBinary, 0o755);
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  while (!existsSync(join(context.root, 'waiting'))) await new Promise((done) => setTimeout(done, 20));
+  await context.pipeline.cancel(run.id);
+  status(run, 'interrupted');
+  assert.deepEqual([run.plan!.version, run.advising!.opinions.length, run.helpers], [1, 0, []]);
+  await context.pipeline.skipAdvice(run.id);
+  status(run, 'awaiting_approval');
+  assert.deepEqual([run.plan!.version, run.advising], [1, undefined]);
+  await assert.rejects(context.pipeline.skipAdvice(run.id));
+
+  rmSync(join(context.root, 'waiting'));
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  while (!existsSync(join(context.root, 'waiting'))) await new Promise((done) => setTimeout(done, 20));
+  await context.pipeline.cancel(run.id);
+  advisor(context, ...spoken(opinion));
+  await context.pipeline.resume(run.id);
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  assert.deepEqual([run.plan!.version, run.advice!.opinions[0].points.length], [2, 2]);
+});
+
+test('의견을 내는 AI를 실행하지 못하거나 답이 이상해도 초안은 남는다', async () => {
+  const context = setup('문구 변경');
+  const run = await toApproval(context);
+  writeFileSync(context.codexBinary, '');
+  chmodSync(context.codexBinary, 0o644);
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  assert.match(run.advice!.opinions[0].problem!, /실행하지 못했습니다/);
+  advisor(context, ...spoken({ summary: '의견 목록이 없음' }));
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  assert.match(run.advice!.opinions[0].problem!, /정해진 형식/);
+});
+
+test('원본의 위치로 적은 비밀 파일은 저장소 복사본에서도 의견을 내는 AI에게 막는다', async () => {
+  const context = setup('문구 변경');
+  context.settings.privateFiles = ['config/key.yml', join(context.web, 'my/key.yml'), 'name.yml'];
+  const run = await toApproval(context);
+  writeFileSync(context.codexBinary, `#!/bin/bash\nprintf '%s\\n' "$@" > '${context.root}/args'\n`);
+  chmodSync(context.codexBinary, 0o755);
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  await context.pipeline.idle();
+  const args = readFileSync(join(context.root, 'args'), 'utf8');
+  for (const path of [join(run.repos[0].worktree, 'config/key.yml'), join(run.repos[0].worktree, 'my/key.yml'), '**/name.yml']) assert.ok(args.includes(`"${path}"="deny"`), path);
+});
+
+test('계획을 Codex에 맡기고, 다시 계획할 때도 지난 계획을 함께 보낸다', async () => {
+  const context = setup('문구 변경');
+  const plan = {
+    summary: 'Codex 계획', confirmedFacts: [], assumptions: [], questions: [], unreadable: [], steps: ['고칩니다'], verification: [], ruleObligations: [], queryPerformance: '해당 없음', deployOrder: [], risks: [],
+    changes: [{ repo: 'demo-web', path: 'src/page.txt', action: 'modify', to: null, why: '문구' }],
+  };
+  advisor(context, ...spoken(plan));
+  context.settings.models.plan = 'codex';
+  const run = await toApproval(context);
+  assert.deepEqual([run.plan!.summary, run.planSessionId, run.sessions?.plan, 'to' in run.plan!.changes[0]], ['Codex 계획', undefined, undefined, false]);
+  await context.pipeline.replan(run.id, { feedback: '모바일도', repos: ['demo-web'], answers: {} });
+  await context.pipeline.idle();
+  status(run, 'awaiting_approval');
+  const asked = readFileSync(join(context.root, 'asked'), 'utf8');
+  assert.ok(asked.includes('모바일도') && asked.includes('[이전 계획]') && asked.includes('Codex 계획') && asked.includes('문구 변경'));
+  await context.pipeline.advise(run.id, { models: ['codex'], answers: {} });
+  await context.pipeline.idle();
+  assert.match(readFileSync(join(context.root, 'asked'), 'utf8'), /지난 계획을 보고 한 말[^]*모바일도/);
+  await context.pipeline.approve(run.id, { planVersion: 3, answers: {} });
+  await context.pipeline.idle();
+  status(run, 'done');
 });
 
 test('커넥터가 붙은 채 시작되면 바로 멈춘다', async () => {

@@ -68,7 +68,7 @@ export class Jira implements TicketSource {
   private async request(path: string): Promise<Response> {
     const { email, cloudId } = this.settings;
     const token = await this.token();
-    if (!email || !cloudId || !token) throw new JiraError('Jira 연결 정보가 없습니다. 위쪽의 "Jira 연결"을 눌러 연결해 주세요.');
+    if (!email || !cloudId || !token) throw new JiraError('Jira 연결 정보가 없습니다. 위쪽 메뉴의 "Jira 연결"을 눌러 연결해 주세요.');
     let response: Response;
     try {
       response = await fetch(`https://api.atlassian.com/ex/jira/${encodeURIComponent(cloudId)}${path}`, {

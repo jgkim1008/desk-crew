@@ -51,6 +51,8 @@ const random = (a, b) => a + Math.random() * (b - a);
 
 /** 계절마다 뒤에 깔리는 풍경과 앞에 놓이는 디오라마 그림 */
 const pictures = { behind: {}, front: {} };
+/** 오려 낸 앞 그림 */
+const cuts = new Map();
 /** 계절이 바뀔 때 그림이 섞이는 시간 */
 const TURN = 3;
 /** 앞 그림의 양 끝이 뒷배경으로 흐려지는 너비 */
@@ -110,6 +112,7 @@ export const isStormy = () => Boolean(EVENTS[weather.kind]?.lively);
 export const windSpeed = () => (EVENTS[weather.kind]?.wind ?? 0) * weather.strength;
 
 export function loadSeasons(scene) {
+  cuts.clear();
   const loaded = {};
   const load = (src) => (loaded[src] ??= Object.assign(new Image(), { src }));
   // 뒷배경은 함께 쓰는 풍경이 기본이고, 테마가 자기 것을 정할 수도 있다.
@@ -124,12 +127,15 @@ export function loadSeasons(scene) {
 /** 높이를 맞췄을 때 그림이 기준보다 양옆으로 더 나가는 너비 */
 const beyond = (image, { width, height }) => (image?.naturalWidth ? Math.max(0, ((image.naturalWidth / image.naturalHeight) * height - width) / 2) : 0);
 
-/** 지난 계절의 그림 위로 지금 계절의 그림이 서서히 나타난다. sides는 그림 양옆에 더 채울 너비다. */
-function drawPicture(pen, { width, height }, images, sides = 0) {
+/** 지난 계절의 그림 위로 지금 계절의 그림이 서서히 나타나게 한다. */
+function* fading(images) {
   const k = turned / TURN;
-  for (const [season, alpha] of [[before, k < 1 ? 1 : 0], [now, k]]) {
-    const image = images[season];
-    if (!alpha || !image?.naturalWidth) continue;
+  for (const [season, alpha] of [[before, k < 1 ? 1 : 0], [now, k]]) if (alpha && images[season]?.naturalWidth) yield [images[season], alpha];
+}
+
+/** 계절이 바뀌는 동안에는 두 계절의 그림을 겹쳐 그린다. sides는 그림 양옆에 더 채울 너비다. */
+function drawPicture(pen, { width, height }, images, sides = 0) {
+  for (const [image, alpha] of fading(images)) {
     pen.globalAlpha = alpha;
     // 끝에서 뒤집어 잇는다. 가운데 그림 밑으로 조금 들여 놓아야 이음매에 줄이 생기지 않는다.
     for (const edge of sides > 0 ? [2, width - 2] : []) {
@@ -207,9 +213,42 @@ export function drawFront(pen, size, view) {
   pen.restore();
 }
 
-/** 앞 캔버스: 캐릭터까지 그린 뒤 시간대의 빛과 날씨를 얹는다. */
-export function drawWeather(pen, size, scene) {
-  drawLight(pen, size, light, scene);
+/** 외곽선을 따라 오려 낸 앞 그림. 한 번 오리면 테마를 바꿀 때까지 다시 쓴다. */
+function cutOut(image, { width, height }, { outline, soft, shadow }) {
+  if (cuts.has(image)) return cuts.get(image);
+  // 그림자가 그림의 아래쪽 밖으로 나가므로 그만큼 크게 잡는다.
+  const [mask, picture] = [0, 1].map(() => Object.assign(document.createElement('canvas'), { width, height: height + 100 }).getContext('2d'));
+  // Safari에는 흐리는 필터가 없어, 화면 밖에 그린 모양의 그림자를 쓴다.
+  const shape = (pen, blur, color, drop = 0) => {
+    pen.save();
+    Object.assign(pen, { shadowColor: color, shadowBlur: blur, shadowOffsetX: width * 2, shadowOffsetY: drop });
+    pen.beginPath();
+    for (const [x, y] of outline) pen.lineTo(x - width * 2, y);
+    pen.fill();
+    pen.restore();
+  };
+  shape(mask, soft * 2, '#000');
+  mask.globalCompositeOperation = 'source-in';
+  const more = beyond(image, { width, height });
+  mask.drawImage(image, -more, 0, width + more * 2, height);
+  if (shadow) shape(picture, 60, 'rgba(40,30,20,0.4)', 16);
+  picture.drawImage(mask.canvas, 0, 0);
+  cuts.set(image, picture.canvas);
+  return picture.canvas;
+}
+
+/** 무대가 여럿일 때의 앞 그림 */
+export function drawCut(pen, size, cut) {
+  for (const [image, alpha] of fading(pictures.front)) {
+    pen.globalAlpha = alpha;
+    pen.drawImage(cutOut(image, size, cut), 0, 0);
+  }
+  pen.globalAlpha = 1;
+}
+
+/** 앞 캔버스: 캐릭터까지 그린 뒤 시간대의 빛과 날씨를 얹는다. spots는 무대마다의 자리다. */
+export function drawWeather(pen, size, scene, spots) {
+  drawLight(pen, size, light, scene, spots);
   const { shade, dark } = EVENTS[weather.kind] ?? {};
   // 밤에는 이미 어두우므로 날씨 때문에 더 어두워지는 정도를 줄인다.
   if (shade) cover(pen, size, shade, dark * weather.strength * (1 - 0.6 * (light.night ?? 0)));

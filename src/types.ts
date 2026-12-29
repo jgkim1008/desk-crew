@@ -1,7 +1,44 @@
 export type Stage = 'analyze' | 'plan' | 'implement' | 'verify' | 'review' | 'commit';
 
+export type Llm = 'claude' | 'codex' | 'antigravity' | 'gemini';
+
 /** Claude를 부르는 단계 */
-export type ClaudeStage = 'analyze' | 'plan' | 'implement' | 'review';
+export type ClaudeStage = 'analyze' | 'plan' | 'implement' | 'verify' | 'review';
+
+/** 만든 에이전트가 하는 일: 계획에 의견 내기, 구현 뒤에 파일 고치기, 바뀐 내용 검토하기 */
+export type AgentJob = 'advise' | 'edit' | 'review';
+
+/** 사용자가 만든 에이전트. 지침은 데이터 폴더의 agents/<id>/AGENTS.md에 있다 */
+export interface CustomAgent {
+  id: string;
+  name: string;
+  job: AgentJob;
+  model: string;
+  effort: string;
+  /** 꺼 두면 부르지 않는다 */
+  on: boolean;
+}
+
+/** 정해진 순서대로 다 거치기(fixed), 계획할 때 일에 맞춰 과정을 정하기(flexible) */
+export type Flow = 'fixed' | 'flexible';
+
+/** 유동형에서 이번 일에 맞춰 정한 과정. 승인할 때 사용자가 바꿀 수 있다 */
+export interface Team {
+  review: boolean;
+  /** 부를 에이전트의 id */
+  agents: string[];
+  reason: string;
+  /** 정할 때 고를 수 있던 에이전트 */
+  choices: Pick<CustomAgent, 'id' | 'name' | 'job'>[];
+}
+
+/** 검증 에이전트가 찾은 것. 실패했으면 원인, 통과했으면 확인되지 않은 것 */
+export interface Checkup {
+  failed: boolean;
+  by: string;
+  summary: string;
+  items: { path: string; text: string }[];
+}
 
 export type RunStatus =
   | 'queued'
@@ -91,6 +128,24 @@ export interface Plan {
   risks: string[];
 }
 
+/** 계획 초안에 다른 AI가 낸 의견. model은 사용자가 만든 에이전트면 `agent:<id>`다 */
+export interface Opinion {
+  model: string;
+  name: string;
+  summary: string;
+  points: { kind: 'missing' | 'wrong' | 'risk' | 'better'; path: string; text: string; adopted?: boolean; reason?: string }[];
+  /** 의견을 받지 못한 이유 */
+  problem?: string;
+}
+
+export interface Advice {
+  /** 이 의견을 듣고 정한 계획의 version */
+  version: number;
+  opinions: Opinion[];
+  /** 의견은 받았지만 계획에 반영하지 못한 이유 */
+  problem?: string;
+}
+
 export interface CheckResult {
   command: string;
   baseline: 'pass' | 'fail' | 'not_run';
@@ -131,6 +186,8 @@ export interface ReviewFinding {
   file: string;
   line: number;
   text: string;
+  /** 여럿이 함께 봤을 때 찾은 AI */
+  by?: string;
 }
 
 export interface Usage {
@@ -162,11 +219,29 @@ export interface FolderFile {
   mixed?: boolean;
 }
 
+/** 여러 AI가 같은 질문에 따로 낸 답 하나. 합친 답이면 model이 `merged`다 */
+export interface Take {
+  model: string;
+  name: string;
+  headline: string;
+  answer: string;
+  caution: string;
+  /** 답을 받지 못한 이유 */
+  problem?: string;
+}
+
 /** 대화의 한 마디. 사용자가 한 말과 그에 대한 답 */
 export interface Turn {
   at: string;
   ask: string;
+  /** 여러 AI가 답했으면 그 가운데 고른 답. 고르기 전에는 비어 있다 */
   answer: string;
+  /** 여러 AI에게 물었을 때 받은 답 */
+  takes?: Take[];
+  /** 고른 답의 model */
+  picked?: string;
+  /** 계획을 쓰는 Claude 대화가 아직 모르는 마디 */
+  apart?: boolean;
 }
 
 /** 허락을 기다리는 일. 화면에 보여줄 것만 담는다 */
@@ -227,7 +302,22 @@ export interface Run {
   checks?: CheckResult[];
   analysis?: Analysis;
   plan?: Plan;
+  /** 유동형으로 쓴 계획일 때만 있다. 없으면 모든 과정을 거친다 */
+  team?: Team;
   planSessionId?: string;
+  /** 여러 AI에게 따로 답을 받거나 그 답을 합치는 중이면 그 상태. merge는 어떻게 합칠지 사용자가 한 말이고, 비어 있을 수 있다 */
+  comparing?: { models: string[]; merge?: string };
+  /** 다른 AI와 함께 고민하는 중이면 그 상태. 멈췄다 이어서 하면 받은 의견은 다시 묻지 않는다 */
+  advising?: { models: string[]; opinions: Opinion[]; version: number };
+  checkup?: Checkup;
+  /** 여럿이 함께 봤을 때 리뷰를 마친 AI */
+  reviewers?: string[];
+  /** 마지막으로 함께 고민한 내용 */
+  advice?: Advice;
+  /** 사용자가 계획을 다시 쓰게 하며 한 말. 지난 대화를 모르는 AI에게 함께 보낸다 */
+  wishes?: string[];
+  /** planSessionId가 앞의 대화를 모르는 채 명령어만 실행한 대화면 true */
+  bare?: boolean;
   /** 단계별로 마지막에 쓴 Claude 대화 */
   sessions?: Partial<Record<ClaudeStage, string>>;
   /** Claude Code로 넘길 때 대화에 넣은 안내. 값이 있으면 사용자가 이어받은 작업이다 */
@@ -252,8 +342,26 @@ export interface Run {
   outputs: string[];
   usage: Usage;
   active?: ActiveProcess;
+  /** 계획에 의견을 내는 다른 AI. 여럿이 함께 돈다 */
+  helpers?: ActiveProcess[];
+  /** 지금 단계에서 함께 일하게 부른 AI. 단계가 바뀌거나 멈추면 비운다 */
+  asked?: Asked[];
   resumeAt?: number;
   unreadable: string[];
+}
+
+export interface Asked {
+  llm: Llm;
+  /** AI나 사용자가 만든 에이전트의 이름 */
+  name: string;
+  stage: Stage;
+  state: 'waiting' | 'answered' | 'failed';
+}
+
+/** 설정에서 쓰기로 한 LLM과, 단계마다 맡은 LLM */
+export interface Lineup {
+  llms: Llm[];
+  stages: Record<Stage, Llm>;
 }
 
 export interface Activity {
@@ -270,6 +378,15 @@ export interface Settings {
   models: Record<ClaudeStage, string>;
   /** 빈 값이면 Claude Code의 기본 노력을 쓴다 */
   efforts: Record<ClaudeStage, string>;
+  /** 계획을 함께 고민할 다른 회사의 모델. 회사마다 하나 */
+  advisors: string[];
+  /** 계획을 쓸 때마다 묻지 않고 의견을 받을지 */
+  autoAdvise: boolean;
+  /** 분석과 리뷰를 함께 볼 다른 회사의 모델 */
+  together: { analyze: string[]; review: string[] };
+  /** 사용자가 만든 에이전트 */
+  agents: CustomAgent[];
+  flow: Flow;
   usageStopAt: number;
   maxFixAttempts: number;
   timeouts: { stageMinutes: number; idleMinutes: number; commandMinutes: number };

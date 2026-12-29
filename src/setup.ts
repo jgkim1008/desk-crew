@@ -10,11 +10,13 @@ import { cleanEnv, runProcess } from './process.ts';
 export type SetupStep = 'tools' | 'claude' | 'login';
 export const isStep = (value: unknown): value is SetupStep => ['tools', 'claude', 'login'].includes(value as string);
 
+/** Claude Code 공식 설치 방법. 받다가 끊긴 스크립트를 실행하지 않게 다 받은 뒤에 실행한다. */
+export const INSTALL_CLAUDE = 'script=$(/usr/bin/curl -fsSL https://claude.ai/install.sh) && exec /bin/bash -c "$script"';
+
 const COMMANDS: Record<SetupStep, [string, ...string[]]> = {
   // Apple의 설치 창만 열고 바로 끝난다.
   tools: ['/usr/bin/xcode-select', '--install'],
-  // Claude Code 공식 설치 방법. 받다가 끊긴 스크립트를 실행하지 않게 다 받은 뒤에 실행한다.
-  claude: ['/bin/bash', '-c', 'script=$(/usr/bin/curl -fsSL https://claude.ai/install.sh) && exec /bin/bash -c "$script"'],
+  claude: ['/bin/bash', '-c', INSTALL_CLAUDE],
   // 브라우저를 열고 로그인이 끝날 때까지 기다린다.
   login: ['claude', 'auth', 'login'],
 };

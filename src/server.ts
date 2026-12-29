@@ -9,11 +9,13 @@ import type { Connection } from './connection.ts';
 import { editedFiles, FolderError, short } from './folder.ts';
 import type { Folders } from './folder.ts';
 import { runsCode } from './guard.ts';
+import { antigravityStatus } from './antigravity.ts';
 import { codexStatus } from './codex.ts';
-import { geminiStatus } from './gemini.ts';
 import { InstallerError } from './installer.ts';
 import { JiraError, TICKET_KEY } from './jira.ts';
 import type { TicketSource } from './jira.ts';
+import { isLlm } from './llms.ts';
+import type { Llms } from './llms.ts';
 import { ActionError, lastSession } from './pipeline.ts';
 import type { Pipeline } from './pipeline.ts';
 import { describeGuides, GuideError, saveGuide } from './rules.ts';
@@ -49,6 +51,7 @@ export interface ServerOptions {
   dataDir: string;
   demo: boolean;
   connection: Connection;
+  llms: Llms;
   setup: Setup;
   folders: Folders;
   sessions: Sessions;
@@ -79,6 +82,7 @@ export function viewRun(run: Run, repos: RepoConfig[]) {
   return {
     ...run,
     active: undefined,
+    helpers: undefined,
     failureLog: undefined,
     snapshots: undefined,
     left: undefined,
@@ -202,7 +206,9 @@ export function createApp(options: ServerOptions): Server {
     ) {
       throw new HttpError(403, '이 화면에서 보낸 요청이 아닙니다.');
     }
-    return write(parts.slice(1), await body(request), response);
+    await write(parts.slice(1), await body(request), response);
+    if (parts[1] === 'agents') store.emit('settings');
+    return;
   }
 
   function runOf(id: string): Run {
@@ -217,6 +223,9 @@ export function createApp(options: ServerOptions): Server {
       return json(response, {
         demo: options.demo,
         jiraReady: await options.connection.ready(),
+        flow: pipeline.flow,
+        compare: true,
+        lineup: pipeline.lineup,
         limit: pipeline.limit,
         characters: characters(),
         folders: options.folders.describe(),
@@ -243,6 +252,7 @@ export function createApp(options: ServerOptions): Server {
     if (resource === 'tickets') return json(response, await options.tickets.list());
     if (resource === 'connections') return json(response, await options.connection.describe());
     if (resource === 'setup') return json(response, await options.setup.describe());
+    if (resource === 'llms' && isLlm(id)) return json(response, await options.llms.describe(id));
     if (resource === 'agents') {
       return json(response, {
         ...describeGuides(repos),
@@ -251,8 +261,8 @@ export function createApp(options: ServerOptions): Server {
       });
     }
     if (resource === 'reviewers') {
-      const [codex, gemini] = await Promise.all([codexStatus(), geminiStatus()]);
-      return json(response, { codex, gemini });
+      const [codex, gemini, antigravity] = await Promise.all([codexStatus(), options.llms.gemini(), antigravityStatus()]);
+      return json(response, { codex, gemini, antigravity });
     }
     if (resource === 'events') return stream(request, response);
     if (resource === 'runs' && id) {
@@ -266,16 +276,17 @@ export function createApp(options: ServerOptions): Server {
     throw new HttpError(404, '찾을 수 없습니다.');
   }
 
-  async function say(run: Run, said: string, answers: Record<string, string>): Promise<void> {
+  async function say(run: Run, said: string, answers: Record<string, string>, compare?: unknown): Promise<void> {
     const original = run.from ? (await options.sessions.list()).find((session) => session.id === run.from) : undefined;
-    const command = run.folder ? await commandIn(said, run.folder) : undefined;
-    await pipeline.say(run.id, { text: said, answers, tickets: await mentioned(said), fromLast: original?.last, command });
+    const command = run.folder ? await commandIn(said, run.folder, compare) : undefined;
+    await pipeline.say(run.id, { text: said, answers, tickets: await mentioned(said), fromLast: original?.last, command, compare });
   }
 
   /** 명령어를 적었으면 찾아 준다. 쓸 수 없는 명령어를 보통 글로 넘기지 않고 알린다. */
-  async function commandIn(said: string, folder: string) {
+  async function commandIn(said: string, folder: string, compare?: unknown) {
     const name = commandName(said);
     if (!name) return undefined;
+    if (compare !== undefined) throw new ActionError('명령어는 여러 AI에게 물을 수 없습니다. 물어볼 내용을 글로 적어주세요.');
     const found = findCommand(name, await pipeline.commands(folder));
     if ('problem' in found) throw new ActionError(found.problem);
     return found;
@@ -293,21 +304,21 @@ export function createApp(options: ServerOptions): Server {
       const request = text(input.request);
       const already = continuing(input.from);
       if (already) {
-        await say(already, request, {});
+        await say(already, request, {}, input.compare);
         return json(response, { id: already.id });
       }
       const from = (await options.sessions.list()).find((session) => session.id === input.from);
       if (!from) throw new HttpError(404, '대화를 찾을 수 없습니다.');
       const tickets = [...new Set([...(await mentioned(request)), ...(await relatedTickets(from.keys))])];
       const at = options.folders.check(from.cwd);
-      return json(response, { id: (await pipeline.startRequest(request, at, tickets, from, await commandIn(request, at))).id });
+      return json(response, { id: (await pipeline.startRequest(request, at, tickets, from, await commandIn(request, at, input.compare), input.compare)).id });
     }
     if (resource === 'runs' && !id) {
       const folder = input.folder ? options.folders.check(text(input.folder)) : undefined;
       if (!input.request) return json(response, { id: (await pipeline.start(text(input.ticket), folder)).id });
       if (!folder) throw new HttpError(400, '작업할 폴더를 먼저 골라주세요.');
       const request = text(input.request);
-      return json(response, { id: (await pipeline.startRequest(request, folder, await mentioned(request), undefined, await commandIn(request, folder))).id });
+      return json(response, { id: (await pipeline.startRequest(request, folder, await mentioned(request), undefined, await commandIn(request, folder, input.compare), input.compare)).id });
     }
     if (resource === 'commands') {
       const from = input.from ? (await options.sessions.list()).find((session) => session.id === input.from)?.cwd : undefined;
@@ -319,10 +330,14 @@ export function createApp(options: ServerOptions): Server {
     if (resource === 'runs') {
       runOf(id);
       const actions: Record<string, () => Promise<void>> = {
-        approve: () => pipeline.approve(id, { planVersion: Number(input.planVersion), answers, ignoreTicketChange: input.ignoreTicketChange === true }),
+        approve: () => pipeline.approve(id, { planVersion: Number(input.planVersion), answers, ignoreTicketChange: input.ignoreTicketChange === true, team: input.team && { review: input.team.review === true, agents: Array.isArray(input.team.agents) ? input.team.agents.map(text) : [] } }),
         replan: () =>
           pipeline.replan(id, { feedback: text(input.feedback), repos: Array.isArray(input.repos) ? input.repos.map(text) : [], answers }),
-        say: () => say(runOf(id), text(input.text), answers),
+        advise: () => pipeline.advise(id, { models: input.models, answers }),
+        'skip-advice': () => pipeline.skipAdvice(id),
+        say: () => say(runOf(id), text(input.text), answers, input.compare),
+        pick: async () => pipeline.pick(id, text(input.model)),
+        merge: async () => pipeline.merge(id, text(input.text)),
         revise: () => pipeline.revise(id, text(input.feedback)),
         answer: async () => pipeline.answer(id, { ask: text(input.ask), allow: input.allow === true, always: input.always === true }),
         accept: () => pipeline.accept(id),
@@ -358,10 +373,23 @@ export function createApp(options: ServerOptions): Server {
       options.setup.start(id, input.again === true);
       return json(response, { ok: true });
     }
+    if (resource === 'llms' && isLlm(id)) {
+      if (id === 'gemini' && input.key !== undefined) return json(response, await options.llms.saveGeminiKey(text(input.key)));
+      await options.llms.openLogin(id);
+      return json(response, { ok: true });
+    }
     if (resource === 'installer') {
       const { file, size } = await options.makeInstaller();
       options.reveal(file);
       return json(response, { file: short(file), size });
+    }
+    if (resource === 'flow') return json(response, { flow: pipeline.chooseFlow(input.flow) });
+    if (resource === 'agents' && id === 'advisors') return json(response, options.connection.chooseAdvisors(input.models, input.auto === true));
+    if (resource === 'agents' && id === 'together') return json(response, options.connection.chooseTogether(text(input.stage), input.models));
+    if (resource === 'agents' && id === 'crew') {
+      if (input.remove === true) return json(response, options.connection.removeAgent(text(input.id)));
+      const { name, job, model, effort, guide, before } = input;
+      return json(response, options.connection.saveAgent({ id: text(input.id), name: text(name), job: text(job), model: text(model), effort: text(effort), on: input.on !== false, guide: text(guide), before: text(before) }));
     }
     if (resource === 'agents' && id) return json(response, options.connection.choose(id, text(input.model), text(input.effort)));
     if (resource === 'guides' && id) {
@@ -394,10 +422,21 @@ export function createApp(options: ServerOptions): Server {
   function stream(request: IncomingMessage, response: ServerResponse): void {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
     const send = (type: string, data: unknown) => response.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
-    const onRun = (run: Run) => send('run', viewRun(run, repos));
+    // 설정을 바꾸거나, 한도에 걸려 다른 LLM으로 바꿔 이어갈 때 화면의 무대도 바꾼다.
+    let lineup = JSON.stringify(pipeline.lineup);
+    const onSettings = () => {
+      const next = JSON.stringify(pipeline.lineup);
+      if (next !== lineup) send('lineup', pipeline.lineup);
+      lineup = next;
+    };
+    const onRun = (run: Run) => {
+      onSettings();
+      send('run', viewRun(run, repos));
+    };
     const onActivity = (activity: unknown) => send('activity', activity);
     const onLimit = (limit: unknown) => send('limit', limit);
     store.on('run', onRun);
+    store.on('settings', onSettings);
     store.on('activity', onActivity);
     store.on('limit', onLimit);
     const beat = setInterval(() => response.write(': 연결 유지\n\n'), 20_000);
@@ -405,6 +444,7 @@ export function createApp(options: ServerOptions): Server {
     request.on('close', () => {
       clearInterval(beat);
       store.off('run', onRun);
+      store.off('settings', onSettings);
       store.off('activity', onActivity);
       store.off('limit', onLimit);
     });

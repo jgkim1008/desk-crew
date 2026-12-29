@@ -46,6 +46,12 @@ async function tool(name, input) {
 }
 
 function finish(data) {
+  // 유동형: 저장소가 둘이거나 SQL이면 리뷰하고, 티켓에 [demo:pick:이름]이 있는 에이전트만 부른다.
+  if (stage.includes('team')) {
+    const review = tour || has('two-repos') || has('sql');
+    const names = JSON.parse(option('--json-schema')).properties.team.properties.agents.items.enum ?? [];
+    data = { ...data, team: { review, agents: names.filter((name) => has(`pick:${name}`)), reason: review ? '동작이 바뀌는 일이라 리뷰까지 합니다.' : '문구만 바꾸는 작은 일이라 리뷰 없이 끝내도 됩니다.' } };
+  }
   const usage = { demo: { inputTokens: 1000, outputTokens: 200, costUSD: 0 } };
   emit({ type: 'result', subtype: 'success', is_error: false, structured_output: data, model_usage_since_last_result: usage });
 }
@@ -160,7 +166,33 @@ async function runFolder() {
   finish({ summary: '고쳤습니다.', deletes: [{ path: `${at}/old.txt` }], renames: [], notes: [], moreFiles: has('more') ? [{ path: `${at}/more.txt`, why: '함께 바꿔야 합니다' }] : [] });
 }
 
-if (stage.includes('answer') || stage.includes('moreFiles')) await runFolder();
+/** 다른 AI의 의견을 하나씩 걸러 넣은 계획. 홀수 번째 의견만 받아들인다. */
+async function runMerge() {
+  const { version, ...plan } = JSON.parse(prompt.match(/\[계획 초안\]\n(.*)/)[1]);
+  const ids = [...prompt.matchAll(/^- (\S+-\d+) \(/gm)].map(([, id]) => id);
+  for (const change of plan.changes.slice(0, 1)) await tool('Read', { file_path: join(process.cwd(), stage.includes('answer') ? '' : change.repo, change.path) });
+  if (stage.includes('answer')) Object.assign(plan, { answer: '', changes: plan.changes.map(({ repo, ...change }) => change) });
+  finish({
+    ...plan,
+    steps: [...plan.steps, '같은 문구가 나오는 다른 화면을 확인합니다.'],
+    decisions: ids.map((id, index) => (index % 2 ? { id, adopted: false, reason: '티켓에서 새 파일로 나누라고 했습니다.' } : { id, adopted: true, reason: '코드를 보니 실제로 빠져 있었습니다.' })),
+  });
+}
+
+/** 여러 AI에게 물었을 때의 답과, 받은 답을 합친 답 */
+async function runCompare() {
+  await tool('Read', { file_path: join(process.cwd(), 'src/page.txt') });
+  if (prompt.includes('<answers>')) {
+    await wait(3000);
+    return finish({ headline: '작은 곳부터 한 번에 바꿉니다', answer: '받은 답을 합쳤습니다.\n\n1. 한 화면의 문구를 한 번에 바꿉니다.\n2. 확인한 뒤 나머지 화면에 넓힙니다.', caution: '' });
+  }
+  await wait(2500);
+  finish({ headline: '한 화면씩 나눠 바꾸는 편이 낫습니다', answer: '`src/page.txt`를 보면 문구가 한 곳에 모여 있습니다.\n\n1. 한 화면만 먼저 바꿉니다.\n2. 문제가 없으면 나머지로 넓힙니다.', caution: '끝날 때까지 두 가지 문구가 함께 보입니다.' });
+}
+
+if (stage.includes('headline')) await runCompare();
+else if (stage.includes('decisions')) await runMerge();
+else if (stage.includes('answer') || stage.includes('moreFiles')) await runFolder();
 else if (tour) await runTour();
 else if (stage.includes('kind')) {
   await wait();

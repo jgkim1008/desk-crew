@@ -9,6 +9,8 @@ import type { RepoConfig, TicketMaterial, TicketRef } from '../types.ts';
 import { TOUR_FILES, TOUR_REPO } from './tour.ts';
 
 export const FAKE_CLAUDE = fileURLToPath(new URL('./fake-claude.mjs', import.meta.url));
+/** 연습 모드에서 계획에 의견을 내는 가짜 Codex, Gemini, Antigravity */
+export const FAKE_ADVISOR = fileURLToPath(new URL('./fake-advisor.mjs', import.meta.url));
 
 const TICKETS: [string, string, string, string][] = [
   ['DEMO-6', '비회원 매물 사진 3장 제한 (전체 과정 예시)', '새 기능', '로그인하지 않은 사용자에게는 매물 상세 화면의 사진을 3장까지만 보여주세요. 나머지는 로그인하면 볼 수 있다고 안내해 주세요. [demo:tour]'],

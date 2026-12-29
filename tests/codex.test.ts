@@ -3,7 +3,7 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { callCodex, codexArgs, codexStatus, describeCommand, isCodex } from '../src/codex.ts';
+import { callCodex, codexArgs, codexStatus, describeCommand, isCodex, strictSchema } from '../src/codex.ts';
 import type { ReadCall } from '../src/claude.ts';
 import { temporary } from './helpers.ts';
 
@@ -95,4 +95,32 @@ test('설치와 로그인 상태, 고를 수 있는 모델을 알려준다', asy
   assert.deepEqual(await codexStatus(binary(0, catalog)), { installed: true, ready: true, models: [{ id: 'codex:m-1', name: 'M 1' }] });
   assert.deepEqual(await codexStatus(binary(1, '오류')), { installed: true, ready: false, models: [] });
   assert.deepEqual(await codexStatus('/없는/codex'), { installed: false, ready: false, models: [] });
+});
+
+test('빠져도 되는 항목은 비울 수 있게 바꿔 보내고, 비운 항목은 없던 것으로 읽는다', async () => {
+  const schema = { type: 'object', required: ['list'], properties: { list: { type: 'array', items: { type: 'object', required: ['a'], properties: { a: { type: 'string' }, to: { type: 'string' } } } } } };
+  const item = strictSchema(schema).properties.list.items;
+  assert.deepEqual([item.required, item.properties.a.type, item.properties.to.type], [['a', 'to'], 'string', ['string', 'null']]);
+  const outcome = await callCodex(call({ schema }), script([started, says('{"list":[{"a":"x","to":null}]}'), done]).file);
+  assert.deepEqual(outcome.ok && outcome.data, { list: [{ a: 'x' }] });
+});
+
+test('이름에 규칙 글자가 든 파일은 사본을 고치게 하고, 그 사이 저장한 내용은 덮어쓰지 않는다', async () => {
+  const root = temporary('codex-copies');
+  const binary = join(root, 'codex');
+  const [edited, saved, linked] = ['[id].txt', '[slug].txt', '[link].txt'].map((name) => join(root, name));
+  for (const path of [edited, saved, linked]) writeFileSync(path, '처음');
+  const done = [{ type: 'item.completed', item: { type: 'agent_message', text: '{}' } }, { type: 'turn.completed', usage: {} }].map((event) => `echo '${JSON.stringify(event)}'`).join('\n');
+  const call = { model: 'codex', prompt: '', cwd: root, schema: { type: 'object', properties: {}, required: [] }, editOnly: [edited, saved, linked], timeoutMs: 10_000, idleMs: 10_000 };
+  const fake = (body: string) => writeFileSync(binary, `#!/bin/bash\nasked=$(cat)\ncopy() { echo "$asked" | grep -F -- "- $1 → " | sed 's/.* → //'; }\n${body}\n${done}\n`, { mode: 0o755 });
+  const read = () => [edited, saved, linked].map((path) => readFileSync(path, 'utf8').trim());
+
+  fake(`echo 고침 > "$(copy '[id].txt')"\necho 사용자 > '${saved}'\nrm "$(copy '[link].txt')"; ln -s /etc/hosts "$(copy '[link].txt')"`);
+  assert.equal((await callCodex(call, binary)).ok, true);
+  assert.deepEqual(read(), ['고침', '사용자', '처음']);
+
+  fake(`echo 다시 > "$(copy '[id].txt')"\necho 사용자2 > '${edited}'`);
+  const outcome = await callCodex(call, binary);
+  assert.match(outcome.ok ? '' : outcome.message, /다른 곳에서도 저장한 파일/);
+  assert.deepEqual(read(), ['사용자2', '사용자', '처음']);
 });

@@ -1,25 +1,32 @@
 import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { callClaude, EDIT_TOOLS, READ_TOOLS } from './claude.ts';
-import { callCodex, isCodex } from './codex.ts';
-import { callGemini, isGemini } from './gemini.ts';
+import { ADVICE_SCHEMA, advicePrompt, areAdvisors, mergePrompt, outsider, recordAdvice, wishesBlock, withDecisions } from './advice.ts';
+import type { Decision } from './advice.ts';
+import { answerer, areAnswerers, combinePrompt, comparePrompt, MERGED, mergeable, planner, TAKE_SCHEMA, talkText } from './compare.ts';
+import { CHECKUP_SCHEMA, checkupPrompt, crewNote, EDIT_SCHEMA, editPrompt, mission, otherHelper, teamNote, toHelper, withTeam } from './crew.ts';
+import type { Helper, TeamAnswer } from './crew.ts';
+import { callClaude, EDIT_TOOLS, READ_TOOLS, SECRET_GLOBS } from './claude.ts';
+import { callAntigravity } from './antigravity.ts';
+import { callCodex, HOW } from './codex.ts';
+import { callGemini, globPatterns, matches } from './gemini.ts';
 import type { GeminiOptions } from './gemini.ts';
-import type { ClaudeCall, FailureReason, Permission, UsageLimit } from './claude.ts';
+import type { ClaudeCall, ClaudeOutcome, FailureReason, Permission, UsageLimit } from './claude.ts';
 import { COMMAND_TOOLS, FREE_TOOLS, listCommands, MAX_ASK, screen } from './commands.ts';
 import type { Command, ToolRequest } from './commands.ts';
-import { expandHome } from './config.ts';
+import { DEFAULT_SETTINGS, expandHome, saveSettings } from './config.ts';
 import * as folders from './folder.ts';
 import * as folderPrompts from './folder-prompts.ts';
 import * as git from './git.ts';
-import { allowedPaths, applyFileOperations, runsCode, safePath, unplannedFiles } from './guard.ts';
+import { allowedPaths, applyFileOperations, dropLinks, insideWorktree, makeParents, onDisk, rulesInCopies, runsCode, safePath, unplannedFiles } from './guard.ts';
 import { TICKET_KEY } from './jira.ts';
 import type { TicketSource } from './jira.ts';
+import { lineupOf, llmOf } from './lineup.ts';
 import { killOrphan } from './process.ts';
 import * as prompts from './prompts.ts';
 import { writeFolderRules, writeRules } from './rules.ts';
 import type { Store } from './store.ts';
-import type { ActiveProcess, Analysis, Asking, ClaudeStage, Plan, RepoConfig, RepoState, ReviewFinding, Run, RunStatus, Settings, Stage, TicketMaterial } from './types.ts';
+import type { ActiveProcess, AgentJob, Analysis, Asked, Asking, Checkup, ClaudeStage, CustomAgent, Flow, Lineup, Opinion, Plan, RepoConfig, RepoState, ReviewFinding, Run, RunStatus, Settings, Stage, Take, TicketMaterial, Turn, Usage } from './types.ts';
 import { check, ensureBaseline, expandCommands, runCommand as runShell } from './verify.ts';
 import type { CommandContext } from './verify.ts';
 
@@ -33,7 +40,10 @@ export interface PipelineOptions {
   claudeBinary?: string;
   codexBinary?: string;
   gemini?: GeminiOptions;
+  antigravityBinary?: string;
   notify?: (title: string, message: string) => void;
+  /** 이어받은 지난 대화의 내용. 그 대화를 모르는 다른 AI에게 물을 때 함께 보낸다 */
+  pastTurns?: (session: string) => Promise<Turn[]>;
   /** Claude 앱에서 대화를 연다. 연습 모드에는 없다 */
   openSession?: (sessionId: string, cwd: string) => Promise<void>;
   /** 앱의 포트. 검증 명령이 앱에 요청을 보내지 못하게 막는 데 쓴다 */
@@ -58,6 +68,11 @@ const MAX_DIFF = 300_000;
 /** 한꺼번에 답하는 대화 수 */
 const MAX_TALKS = 3;
 const MAX_TICKETS = 3;
+/** 다른 AI에게 함께 보낼, 이어받은 지난 대화의 길이 */
+const MAX_PAST = 40_000;
+const COMPARING = '여러 AI가 따로 답을 쓰고 있습니다. 서로의 답은 보지 못합니다.';
+/** 유동형에서 고칠 파일이 이보다 많으면 작은 일로 보지 않는다 */
+const SMALL_FILES = 3;
 const STOPPED: RunStatus[] = ['failed', 'interrupted', 'paused'];
 const SETTLED: RunStatus[] = [...STOPPED, 'needs_attention', 'done'];
 
@@ -71,6 +86,13 @@ interface ImplementResult {
   notes: string[];
   commits: { repo: string; title: string; body: string }[];
 }
+
+type FolderPlan = Omit<Plan, 'version' | 'changes'> & { answer: string; changes: Omit<Plan['changes'][number], 'repo'>[] };
+
+const KINDS: Record<Analysis['kind'], string> = { code: '코드 수정', sql: 'SQL 작성', both: '코드 수정과 SQL 작성', investigate: '원인 조사', not_dev: '개발 건이 아님' };
+/** 의견을 낼 AI의 목록에서 사용자가 만든 에이전트를 가리키는 앞글자 */
+const CREW = 'agent:';
+type HelperCall = Pick<ClaudeCall, 'prompt' | 'rulesFile' | 'readAlso' | 'signal' | 'editOnly' | 'writeIn' | 'onEdit'> & { schema: object };
 
 /** 앱이 대화에 안내를 넣지 않았지만 사용자가 직접 고쳤을 수 있는 작업의 handoff 값 */
 const BY_USER = 'by-user';
@@ -115,7 +137,10 @@ export class Pipeline {
     for (const run of this.store.all()) {
       if (run.status !== 'running') continue;
       if (run.active && (await killOrphan(run.active))) this.store.log(run, 'info', '남아 있던 프로세스를 종료했습니다');
+      for (const helper of run.helpers ?? []) await killOrphan(helper);
       run.active = undefined;
+      run.helpers = undefined;
+      run.asked = undefined;
       run.asking = undefined;
       if (run.folder) folders.recordEdits(run);
       this.setStatus(run, 'interrupted', '앱이 꺼져 작업이 중단됐습니다. 이어서 실행할 수 있습니다.');
@@ -175,8 +200,9 @@ export class Pipeline {
   // ── 사용자 요청 ───────────────────────────────────────────
 
   /** 티켓 없이 사용자가 적은 일을 고른 폴더에서 한다. folder는 확인을 마친 실제 경로여야 한다. */
-  async startRequest(request: string, folder: string, tickets: string[] = [], from?: { id: string; title: string; last: string }, command?: Command): Promise<Run> {
+  async startRequest(request: string, folder: string, tickets: string[] = [], from?: { id: string; title: string; last: string }, command?: Command, compare?: unknown): Promise<Run> {
     if (!request.trim()) throw new ActionError('할 일을 적어주세요.');
+    const comparing = this.comparing(compare);
     const title = from?.title ?? request.trim().split('\n')[0];
     const run = this.create({ key: '', summary: title.length > 80 ? `${title.slice(0, 80)}…` : title, status: '', type: '', priority: '', updated: '', url: '' }, folder);
     run.request = request.trim();
@@ -184,6 +210,7 @@ export class Pipeline {
     run.tickets = tickets.slice(0, MAX_TICKETS);
     if (from) Object.assign(run, { from: from.id, fromLast: from.last });
     if (command) run.command = { text: run.request, builtin: command.builtin };
+    if (comparing) run.comparing = comparing;
     this.enqueue(run, 'plan');
     return run;
   }
@@ -192,7 +219,7 @@ export class Pipeline {
    * 폴더에서 하는 작업에 이어서 말한다. 답만 하거나 새 계획을 세우며, 고치려면 다시 승인받는다.
    * fromLast는 이어받은 원래 대화의 마지막 시각이다. 그 사이 원래 대화가 늘었으면 거기까지 다시 이어받는다.
    */
-  async say(id: string, input: { text: string; answers?: Record<string, string>; tickets?: string[]; fromLast?: string; command?: Command }): Promise<void> {
+  async say(id: string, input: { text: string; answers?: Record<string, string>; tickets?: string[]; fromLast?: string; command?: Command; compare?: unknown }): Promise<void> {
     const run = this.find(id);
     if (!run.folder) throw new ActionError('폴더를 고른 작업에서만 대화할 수 있습니다.');
     this.expect(run, [...SETTLED, 'awaiting_approval'], '이어서 말');
@@ -200,15 +227,49 @@ export class Pipeline {
     if (!text) throw new ActionError('할 말을 적어주세요.');
     const { command } = input;
     if (command && run.status === 'awaiting_approval') throw new ActionError('승인을 기다리는 계획이 있습니다. 계획을 승인하거나 바꿀 점을 말한 뒤에 명령어를 써 주세요.');
+    const comparing = this.comparing(input.compare);
+    if (comparing && run.status === 'awaiting_approval') throw new ActionError('승인을 기다리는 계획이 있습니다. 계획에 대한 의견은 "다른 AI와 같이 고민"으로 받을 수 있습니다.');
     const talk = (run.talk ??= [{ at: run.createdAt, ask: run.request ?? `${run.ticket.key} 티켓을 처리해 주세요.`, answer: run.answer ?? '' }]);
     const last = talk.at(-1)!;
-    last.answer ||= run.message;
+    if (!mergeable(last).length) last.answer ||= run.message;
     talk.push({ at: new Date().toISOString(), ask: text, answer: '' });
     run.tickets = [...new Set([...(input.tickets ?? []), ...(run.tickets ?? [])])].slice(0, MAX_TICKETS);
     run.command = command && { text, builtin: command.builtin };
     // 명령어는 지금까지의 대화에 하는 일이므로, 여기서 나눈 대화를 두고 다시 이어받지 않는다.
     if (run.from && !(command && run.planSessionId) && input.fromLast && input.fromLast > (run.fromLast ?? run.createdAt)) Object.assign(run, { fromLast: input.fromLast, planSessionId: undefined });
-    Object.assign(run, { feedback: text, answers: input.answers ?? {}, answer: '', approvedPlanVersion: 0, acceptedFiles: [], unplannedFiles: [] });
+    Object.assign(run, { feedback: text, answers: input.answers ?? {}, answer: '', advising: undefined, comparing, approvedPlanVersion: 0, acceptedFiles: [], unplannedFiles: [] });
+    this.enqueue(run, 'plan');
+  }
+
+  private comparing(models: unknown): Run['comparing'] {
+    if (models === undefined) return undefined;
+    if (!areAnswerers(models)) throw new ActionError('답을 비교할 AI를 둘 이상 골라주세요.');
+    return { models };
+  }
+
+  /** 여러 AI의 답 가운데 하나로 정한다. 이어서 말하기 전에는 다시 고를 수 있다. */
+  pick(id: string, model: string): void {
+    const run = this.find(id);
+    this.expect(run, SETTLED, '답을 고르기');
+    const turn = run.talk?.at(-1);
+    const take = turn?.takes?.find((item) => item.model === model && !item.problem);
+    if (!take) throw new ActionError('고를 답이 없습니다.');
+    this.settle(run, turn!, take);
+    this.setStatus(run, 'done', `${take.name}${take.model === MERGED ? '으' : '의 답으'}로 정했습니다.`);
+  }
+
+  private settle(run: Run, turn: Turn, take: Take): void {
+    turn.picked = take.model;
+    turn.answer = take.answer;
+    Object.assign(run, { answer: take.answer, comparing: undefined, resumeAt: undefined });
+  }
+
+  /** 받은 답을 하나로 합치게 한다. */
+  merge(id: string, wish: string): void {
+    const run = this.find(id);
+    this.expect(run, SETTLED, '답을 합치기');
+    if (mergeable(run.talk?.at(-1)).length < 2) throw new ActionError('합치려면 답이 둘 이상 있어야 합니다.');
+    run.comparing = { models: [], merge: wish.trim() };
     this.enqueue(run, 'plan');
   }
 
@@ -270,7 +331,7 @@ export class Pipeline {
 
   async approve(
     id: string,
-    input: { planVersion: number; answers: Record<string, string>; ignoreTicketChange?: boolean },
+    input: { planVersion: number; answers: Record<string, string>; ignoreTicketChange?: boolean; team?: { review: boolean; agents: string[] } },
   ): Promise<void> {
     const run = this.find(id);
     this.expect(run, ['awaiting_approval'], '승인');
@@ -284,6 +345,7 @@ export class Pipeline {
           throw new ActionError('TICKET_CHANGED: 계획을 쓴 뒤 티켓이 바뀌었습니다. 다시 계획하거나, 바뀐 내용을 확인하고 그대로 승인해 주세요.');
         }
       }
+      if (run.team && input.team) this.setTeam(run, { ...input.team, reason: run.team.reason });
       run.answers = input.answers;
       run.feedback = '';
       run.approvedPlanVersion = run.plan!.version;
@@ -309,8 +371,30 @@ export class Pipeline {
     // 재개한 세션에는 새 저장소의 규칙이 들어가지 않으므로 대상이 바뀌면 새로 시작한다.
     if (before !== input.repos.join()) run.planSessionId = undefined;
     run.feedback = input.feedback.trim() || '대상 저장소를 바꿨습니다. 다시 계획해 주세요.';
+    if (input.feedback.trim()) run.wishes = [...(run.wishes ?? []), input.feedback.trim()];
     run.answers = input.answers;
+    run.advising = undefined;
     this.enqueue(run, 'plan');
+  }
+
+  /** 승인을 기다리는 계획에 다른 회사의 AI가 의견을 내게 한다. */
+  async advise(id: string, input: { models: unknown; answers: Record<string, string> }): Promise<void> {
+    const run = this.find(id);
+    this.expect(run, ['awaiting_approval'], '함께 고민');
+    if (!areAdvisors(input.models) || !input.models.length) throw new ActionError('함께 고민할 AI를 골라주세요.');
+    run.answers = input.answers;
+    run.advising = { models: input.models, opinions: [], version: run.plan!.version + 1 };
+    this.enqueue(run, 'plan');
+  }
+
+  /** 의견을 받다 멈췄을 때, 더 기다리지 않고 이미 있는 계획으로 돌아간다. */
+  async skipAdvice(id: string): Promise<void> {
+    const run = this.find(id);
+    this.expect(run, STOPPED, '의견 없이 진행');
+    if (!run.advising || !run.plan) throw new ActionError('돌아갈 계획이 없습니다.');
+    run.advising = undefined;
+    run.resumeAt = undefined;
+    this.setStatus(run, 'awaiting_approval', '계획을 확인하고 승인해 주세요.');
   }
 
   async revise(id: string, feedback: string): Promise<void> {
@@ -323,9 +407,11 @@ export class Pipeline {
         if (state.worktreeRemoved && state.branch) await git.assertReattachable(this.config(state.id), state.branch);
       }
       run.feedback = feedback.trim();
+      this.reviewAgain(run);
       run.fixAttempts = 0;
       run.findings = [];
       run.reviewSummary = '';
+      run.checkup = undefined;
       this.enqueue(run, 'implement');
     });
   }
@@ -415,7 +501,8 @@ export class Pipeline {
     if (run.folder || !run.handoff || !run.approvedPlanVersion) throw new ActionError('Claude Code에서 이어받은 작업이 아닙니다.');
     if (run.repos.some((state) => state.worktreeRemoved)) throw new ActionError('작업 폴더를 정리해 검증할 수 없습니다.');
     if (this.wantsCode(run) && run.repos.some((state) => !state.branch)) throw new ActionError('아직 구현을 시작하지 않았습니다. "이어서 실행"을 눌러주세요.');
-    Object.assign(run, { fixAttempts: 0, findings: [], reviewSummary: '', feedback: '', snapshots: {} });
+    Object.assign(run, { fixAttempts: 0, findings: [], reviewSummary: '', checkup: undefined, feedback: '', snapshots: {} });
+    this.reviewAgain(run);
     this.enqueue(run, 'verify');
   }
 
@@ -432,7 +519,7 @@ export class Pipeline {
         skipped.length ? `그 뒤에 다른 곳에서도 고친 파일은 그대로 두었습니다: ${skipped.join(', ')}.` : '',
         restored.length && kept ? `되돌리기 전 내용을 보관했습니다: ${kept}` : '',
       ];
-      Object.assign(run, { findings: [], reviewSummary: '', checks: [], unplannedFiles: [], failureLog: '' });
+      Object.assign(run, { findings: [], reviewSummary: '', checkup: undefined, checks: [], unplannedFiles: [], failureLog: '' });
       this.store.log(run, 'info', message[0]);
       this.setStatus(run, 'done', message.filter(Boolean).join(' '));
     });
@@ -570,7 +657,7 @@ export class Pipeline {
   private async execute(run: Run, signal: AbortSignal): Promise<void> {
     const stages: Record<Stage, (run: Run, signal: AbortSignal) => Promise<Stage>> = {
       analyze: (r, s) => this.analyze(r, s),
-      plan: (r, s) => (r.command ? this.runCommand(r, s) : r.folder ? this.planFolder(r, s) : this.plan(r, s)),
+      plan: (r, s) => (r.command ? this.runCommand(r, s) : r.comparing ? this.compare(r, s) : r.folder ? this.planFolder(r, s) : this.plan(r, s)),
       implement: (r, s) => (r.folder ? this.implementFolder(r, s) : this.implement(r, s)),
       verify: (r, s) => (r.folder ? this.verifyFolder(r, s) : this.verify(r, s)),
       review: (r, s) => (r.folder ? this.reviewFolder(r, s) : this.review(r, s)),
@@ -590,13 +677,15 @@ export class Pipeline {
     try {
       if (run.folder && !existsSync(run.folder)) throw new Stop('failed', `작업할 폴더가 없습니다: ${run.folder}`);
       for (;;) {
-        this.setStatus(run, 'running', run.command ? '명령어를 실행하고 있습니다.' : messages[run.stage]);
+        run.asked = undefined;
+        this.setStatus(run, 'running', run.command ? '명령어를 실행하고 있습니다.' : run.comparing ? COMPARING : messages[run.stage]);
         run.stage = await stages[run.stage](run, signal);
         run.active = undefined;
         if (signal.aborted) throw new Stop('interrupted', '사용자가 중지했습니다.');
       }
     } catch (error) {
       run.active = undefined;
+      run.asked = undefined;
       const stop = error instanceof Stop ? error : undefined;
       const status = signal.aborted ? 'interrupted' : (stop?.status ?? 'failed');
       const message = signal.aborted ? '중지했습니다. 이어서 실행할 수 있습니다.' : (error as Error).message;
@@ -639,34 +728,43 @@ export class Pipeline {
 
   private async claude<T>(run: Run, call: Pick<ClaudeCall, 'tools' | 'schema' | 'prompt' | 'rulesFile' | 'resume' | 'forkName' | 'signal' | 'onEdit' | 'editOnly' | 'readAlso' | 'onAsk' | 'onDone' | 'builtin'>, stage: ClaudeStage) {
     const { timeouts, models, efforts } = this.options.settings;
-    // 파일을 고치는 단계의 안전장치는 Claude Code에만 맞춰져 있다.
-    const other = stage !== 'review' || !call.schema ? undefined : isCodex(models[stage]) ? 'Codex' : isGemini(models[stage]) ? 'Gemini' : undefined;
-    if (!other) await this.checkLimit(call.signal);
-    let last = '';
-    const common = {
-      ...call,
-      model: models[stage],
-      effort: efforts[stage],
-      cwd: run.folder ?? run.workspace,
-      denyRead: run.folder ? this.options.settings.privateFiles : [],
-      timeoutMs: timeouts.stageMinutes * 60_000,
-      idleMs: timeouts.idleMinutes * 60_000,
-      onActivity: (kind: 'tool' | 'thinking' | 'error', text: string) => {
-        if (kind === 'thinking' && last === text) return;
-        last = text;
-        this.store.log(run, kind, text);
-      },
-      onStart: (active: Omit<ActiveProcess, 'label'>) => {
-        run.active = { ...active, label: other?.toLowerCase() ?? 'claude' };
-        this.store.save(run);
-      },
-    };
-    if (other) this.store.log(run, 'info', `${other}가 검토합니다`);
-    // 다른 회사로 나가므로, 저장소 복사본에서도 막고 준비·검증 명령에만 막던 폴더도 막는다.
-    const reading = { ...common, denyRead: [...this.options.settings.privateFiles, ...this.options.settings.privateFolders], schema: call.schema! };
-    const outcome = other === 'Codex' ? await callCodex<T>(reading, this.options.codexBinary) : other ? await callGemini<T>(reading, this.options.gemini) : await callClaude<T>(
+    if (stage === 'plan' && call.schema) {
+      const choices = this.roster(run).map(({ agent, helper }) => ({ job: agent.job, helper }));
+      call = this.flow === 'flexible'
+        ? { ...call, schema: withTeam(call.schema, choices.map(({ helper }) => helper.name)), prompt: call.prompt + teamNote(choices) }
+        : { ...call, prompt: call.prompt + crewNote(choices.filter(({ job }) => job === 'edit').map(({ helper }) => helper)) };
+    }
+    // 앞의 Claude 대화를 이어 쓰는 것은 Claude만 할 수 있다.
+    const other = outsider(models[stage]);
+    if (other && call.schema && !call.resume) {
+      if (stage === 'implement' && !run.folder) this.outputFolder(run);
+      const edits = stage === 'implement' && { editOnly: this.writable(run), writeIn: run.folder ? [] : [join(run.workspace, '_output')] };
+      const outcome = await this.outside<T>(run, { name: other, model: models[stage], effort: efforts[stage] }, { ...call, schema: call.schema, ...edits });
+      const old = run.sessions?.[stage];
+      if (outcome.ok && old) {
+        // 이제 이 단계의 내용은 앞의 Claude 대화에 없다. 앱이 만든 대화라는 것은 기억해 지난 대화 목록에 나오지 않게 한다.
+        run.oldSessions = [...(run.oldSessions ?? []), old];
+        delete run.sessions![stage];
+      }
+      return outcome;
+    }
+    if (other && call.schema) this.store.log(run, 'info', `지난 대화를 이어 쓰는 일은 ${other}가 할 수 없어 Claude가 합니다`);
+    await this.checkLimit(call.signal);
+    const outcome = await callClaude<T>(
       {
-        ...common,
+        ...call,
+        model: other ? DEFAULT_SETTINGS.models[stage] : models[stage],
+        effort: other ? '' : efforts[stage],
+        cwd: run.folder ?? run.workspace,
+        // 분석과 계획에서 읽은 내용은 다른 회사의 AI에게 넘어갈 수 있다.
+        denyRead: run.folder ? this.options.settings.privateFiles : ['analyze', 'plan'].includes(stage) ? this.hidden(run) : [],
+        timeoutMs: timeouts.stageMinutes * 60_000,
+        idleMs: timeouts.idleMinutes * 60_000,
+        onActivity: this.reporter(run),
+        onStart: (active) => {
+          run.active = { ...active, label: 'claude' };
+          this.store.save(run);
+        },
         onSession: (session) => {
           const old = run.sessions?.[stage];
           if (run.from && old && old !== session) run.oldSessions = [...(run.oldSessions ?? []), old];
@@ -678,12 +776,422 @@ export class Pipeline {
       this.options.claudeBinary,
     );
     run.active = undefined;
-    run.usage.calls += outcome.usage.calls;
-    run.usage.inputTokens += outcome.usage.inputTokens;
-    run.usage.outputTokens += outcome.usage.outputTokens;
-    run.usage.costUsd += outcome.usage.costUsd;
-    this.store.save(run);
+    this.count(run, outcome.usage);
     return outcome;
+  }
+
+  /** 다른 회사의 AI에게 일을 맡긴다. 대화를 이어 쓸 수 없으므로 할 말을 모두 담아 보내야 한다. */
+  private async outside<T>(run: Run, { name, model, effort }: Helper, call: HelperCall): Promise<ClaudeOutcome<T>> {
+    const { timeouts } = this.options.settings;
+    const company = outsider(model)!;
+    this.store.log(run, 'info', `${name}에게 맡겼습니다`);
+    const cwd = run.folder ?? run.workspace;
+    // 다른 회사로 나가므로, 저장소 복사본에서도 막고 준비·검증 명령에만 막던 폴더도 막는다.
+    const denyRead = this.hidden(run);
+    // 고칠 수 있게 하면 읽을 수도 있게 된다. 비밀 파일은 계획에 있어도 맡기지 않는다.
+    const secret = [...SECRET_GLOBS, '**/.git', ...denyRead].flatMap((glob) => globPatterns(glob.normalize('NFC'), cwd)).map((pattern) => new RegExp(pattern));
+    const editOnly = call.editOnly?.filter((path) => !secret.some((pattern) => pattern.test(path.normalize('NFC'))));
+    const refused = call.editOnly?.filter((path) => !editOnly!.includes(path)) ?? [];
+    if (refused.length) run.notes = [...new Set([...run.notes, ...refused.map((path) => `비밀 파일이라 ${name}에게 맡기지 않았습니다. 직접 고쳐주세요: ${relative(cwd, path)}`)])];
+    const read = (path: string) => (existsSync(path) ? readFileSync(path, 'latin1') : undefined);
+    const before = editOnly?.map(read);
+    const tidy = makeParents(editOnly ?? []);
+    const helper = this.helper(run, company);
+    const reading = {
+      schema: call.schema!,
+      prompt: call.prompt,
+      rulesFile: call.rulesFile,
+      readAlso: call.readAlso,
+      signal: call.signal,
+      model,
+      effort,
+      cwd,
+      denyRead,
+      editOnly,
+      writeIn: call.writeIn,
+      timeoutMs: timeouts.stageMinutes * 60_000,
+      idleMs: timeouts.idleMinutes * 60_000,
+      onActivity: this.reporter(run, `${name}: `),
+      onStart: helper.start,
+    };
+    try {
+      const outcome = company === 'Codex' ? await callCodex<T>(reading, this.options.codexBinary)
+        : company === 'Antigravity' ? await callAntigravity<T>(reading, this.options.antigravityBinary)
+          : await callGemini<T>(reading, this.options.gemini);
+      this.count(run, outcome.usage);
+      const links = this.unlink(run, editOnly, before, call.writeIn);
+      if (links.length) return { ok: false, reason: 'other', message: `${name}가 파일 대신 링크를 만들어 지우고 멈췄습니다: ${links.map((path) => relative(cwd, path)).join(', ')}`, sessionId: '', usage: outcome.usage };
+      return { ...outcome, sessionId: '' };
+    } finally {
+      helper.end();
+      this.unlink(run, editOnly, before, call.writeIn);
+      tidy();
+      editOnly?.forEach((path, index) => read(path) !== before![index] && call.onEdit?.(path));
+    }
+  }
+
+  /** 고치라고 맡긴 자리에 만든 링크를 지운다. 그대로 두면 앱이 따라가 작업 폴더 밖의 파일을 읽어 다른 회사로 보낼 수 있다. */
+  private unlink(run: Run, files: string[] = [], before: (string | undefined)[] = [], folders: string[] = []): string[] {
+    const links = [...files.filter((path) => lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()), ...folders].flatMap(dropLinks);
+    for (const path of links) {
+      const old = before[files.indexOf(path)];
+      if (old !== undefined) writeFileSync(path, old, 'latin1');
+    }
+    if (links.length) this.store.log(run, 'error', `링크를 지웠습니다: ${links.map((path) => relative(run.folder ?? run.workspace, path)).join(', ')}`);
+    return links;
+  }
+
+  /** 단계를 맡은 AI와 동시에 도는 프로그램. 앱이 갑자기 꺼져도 다음에 끝낼 수 있게 적어 둔다. */
+  private helper(run: Run, company: string) {
+    let started: ActiveProcess | undefined;
+    return {
+      start: (active: Omit<ActiveProcess, 'label'>) => {
+        started = { ...active, label: company.toLowerCase() };
+        run.helpers = [...(run.helpers ?? []), started];
+        this.store.save(run);
+      },
+      end: () => {
+        run.helpers = run.helpers?.filter((item) => item !== started);
+      },
+    };
+  }
+
+  get flow(): Flow {
+    return this.options.settings.flow === 'flexible' ? 'flexible' : 'fixed';
+  }
+
+  get lineup(): Lineup {
+    return lineupOf(this.options.settings);
+  }
+
+  /** 일하는 방식을 바꾼다. 이미 쓴 계획은 그대로 두고 다음 계획부터 따른다. */
+  chooseFlow(flow: unknown): Flow {
+    if (flow !== 'fixed' && flow !== 'flexible') throw new ActionError('고정형이나 유동형을 골라주세요.');
+    saveSettings(this.options.dataDir, { flow });
+    this.options.settings.flow = flow;
+    return flow;
+  }
+
+  /** 유동형에서 정한 과정을 적는다. 결과를 검토할 에이전트를 부르면 리뷰도 한다. */
+  private setTeam(run: Run, { review, agents, reason }: TeamAnswer): void {
+    const choices = run.team?.choices ?? [];
+    const picked = choices.filter(({ id }) => agents.includes(id));
+    run.team = { review: review || picked.some(({ job }) => job === 'review'), agents: picked.map(({ id }) => id), reason, choices };
+  }
+
+  /** 계획과 함께 온 답에서 이번 일의 과정을 정한다. 고정형으로 쓴 계획이면 비운다. */
+  private planTeam(run: Run, answer: TeamAnswer | undefined, plan: Plan): void {
+    if (!answer) {
+      run.team = undefined;
+      return;
+    }
+    run.team = { review: true, agents: [], reason: '', choices: this.roster(run).map(({ agent: { id, name, job } }) => ({ id, name, job })) };
+    // AI가 작은 일로 봐도 파일이 많거나 SQL이 있으면 리뷰한다.
+    const large = plan.changes.length > SMALL_FILES ? `고칠 파일이 ${plan.changes.length}개라` : run.analysis && ['sql', 'both'].includes(run.analysis.kind) ? 'SQL이 있어' : '';
+    const forced = !answer.review && large ? ` ${large} 리뷰도 합니다.` : '';
+    this.setTeam(run, { review: answer.review || Boolean(large), agents: run.team.choices.filter(({ name }) => answer.agents.includes(name)).map(({ id }) => id), reason: answer.reason + forced });
+  }
+
+  /** 계획할 때 작은 일로 봤어도, 그 뒤에 더 고친 내용까지 작은지는 알 수 없다. */
+  private reviewAgain(run: Run): void {
+    if (run.team) run.team.review = true;
+  }
+
+  private crew(run: Run, job: AgentJob): Helper[] {
+    return this.roster(run).filter(({ agent }) => agent.job === job && (!run.team || run.team.agents.includes(agent.id))).map(({ helper }) => helper);
+  }
+
+  /** 켜 둔 에이전트. 지침 파일이 없어진 에이전트는 빼고 알려준다. */
+  private roster(run: Run): { agent: CustomAgent; helper: Helper }[] {
+    return this.options.settings.agents.filter((agent) => agent.on).flatMap((agent) => {
+      try {
+        return [{ agent, helper: toHelper(this.options.dataDir, agent) }];
+      } catch (error) {
+        run.notes = [...new Set([...run.notes, (error as Error).message])];
+        return [];
+      }
+    });
+  }
+
+  /** 단계를 맡은 에이전트 곁에서 함께 일하는 AI에게 맡긴다. 지난 대화 목록에 남지 않게 기록하지 않는다. */
+  private async ask<T>(run: Run, who: Helper, call: HelperCall): Promise<ClaudeOutcome<T>> {
+    const asked: Asked = { llm: llmOf(who.model), name: who.name, stage: run.stage, state: 'waiting' };
+    run.asked = [...(run.asked ?? []), asked];
+    this.store.save(run);
+    try {
+      const outcome = await this.callHelper<T>(run, who, call);
+      asked.state = outcome.ok ? 'answered' : 'failed';
+      return outcome;
+    } catch (error) {
+      asked.state = 'failed';
+      throw error;
+    } finally {
+      this.store.save(run);
+    }
+  }
+
+  private async callHelper<T>(run: Run, who: Helper, call: HelperCall): Promise<ClaudeOutcome<T>> {
+    if (outsider(who.model)) return this.outside<T>(run, who, call);
+    const { timeouts } = this.options.settings;
+    await this.checkLimit(call.signal);
+    this.store.log(run, 'info', `${who.name}에게 맡겼습니다`);
+    const helper = this.helper(run, 'Claude');
+    try {
+      const outcome = await callClaude<T>(
+        {
+          ...call,
+          tools: call.editOnly ? EDIT_TOOLS : READ_TOOLS,
+          editOnly: call.editOnly && [...new Set(call.editOnly.flatMap((path) => [path, path.normalize('NFC'), path.normalize('NFD')]))],
+          model: who.model,
+          effort: who.effort,
+          cwd: run.folder ?? run.workspace,
+          denyRead: this.hidden(run),
+          unsaved: true,
+          timeoutMs: timeouts.stageMinutes * 60_000,
+          idleMs: timeouts.idleMinutes * 60_000,
+          onActivity: this.reporter(run, `${who.name}: `),
+          onStart: helper.start,
+          onLimit: (limit) => this.setLimit(limit),
+        },
+        this.options.claudeBinary,
+      );
+      this.count(run, outcome.usage);
+      return outcome;
+    } finally {
+      helper.end();
+    }
+  }
+
+  /** 곁에서 돕는 일은 어떻게 실패해도 작업을 멈추지 않는다. 대신 이유를 돌려준다. */
+  private async tryAsk<T>(run: Run, who: Helper, call: HelperCall): Promise<{ name: string; data?: T; problem: string }> {
+    const { name } = who;
+    const fail = (message: string) => {
+      const problem = message.replace(HOW, '').replace(/ +/g, ' ').trim();
+      if (!call.signal?.aborted) this.store.log(run, 'error', `${name}: ${problem}`);
+      return { name, problem };
+    };
+    try {
+      const outcome = await this.ask<T>(run, who, call);
+      if (!outcome.ok) return fail(outcome.message);
+      return matches(call.schema, outcome.data) ? { name, data: outcome.data, problem: '' } : fail(`${name}의 답이 정해진 형식이 아니었습니다.`);
+    } catch (error) {
+      return fail(`${name}의 일을 실행하지 못했습니다. (${(error as Error).message})`);
+    }
+  }
+
+  /** 단계를 맡은 에이전트와 돕는 AI를 동시에 부른다. 맡은 쪽이 실패하면 나머지도 멈춘다. */
+  private async together<M, T>(run: Run, signal: AbortSignal, main: () => Promise<ClaudeOutcome<M>>, helpers: Helper[], call: (helper: Helper) => HelperCall): Promise<[M, { name: string; data?: T; problem: string }[]]> {
+    const stop = new AbortController();
+    const both = AbortSignal.any([signal, stop.signal]);
+    const others = Promise.all(helpers.map((helper) => this.tryAsk<T>(run, helper, { ...call(helper), signal: both })));
+    let outcome: ClaudeOutcome<M> | undefined;
+    try {
+      outcome = await main();
+    } finally {
+      if (!outcome?.ok) stop.abort();
+      else if (helpers.length) this.setStatus(run, 'running', '함께 보는 AI의 답을 기다리고 있습니다.');
+      await others;
+    }
+    if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
+    if (signal.aborted) throw this.stopFor('cancelled', '사용자가 중지했습니다.');
+    const answers = await others;
+    const problems = answers.filter((answer) => answer.problem).map((answer) => `${answer.name}의 의견은 받지 못했습니다. ${answer.problem}`);
+    run.notes = [...new Set([...run.notes, ...problems])];
+    return [outcome.data, answers];
+  }
+
+  /** 계획에 있어 고칠 수 있는 파일의 전체 경로. 링크는 따라가면 작업 폴더 밖일 수 있어 뺀다. */
+  private writable(run: Run): string[] {
+    const places = run.folder
+      ? [{ root: run.folder, paths: this.folderFiles(run) }]
+      : run.repos.map((state) => ({ root: state.worktree, paths: allowedPaths(run.plan!, state.id, [...run.acceptedFiles, ...run.unplannedFiles]) }));
+    return places.flatMap(({ root, paths }) => [...paths].flatMap((path) => {
+      try {
+        insideWorktree(root, path);
+      } catch (error) {
+        run.notes = [...new Set([...run.notes, (error as Error).message])];
+        return [];
+      }
+      const file = onDisk(root, path);
+      return lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? [] : [file];
+    }));
+  }
+
+  /** 구현이 끝난 뒤, 파일을 고치는 에이전트를 만든 순서대로 부른다. 검증 실패를 고치는 중에는 부르지 않는다. */
+  private async finishing(run: Run, call: Pick<HelperCall, 'rulesFile' | 'readAlso' | 'signal'>, onEdit?: (path: string) => void): Promise<void> {
+    if (run.fixAttempts) return;
+    for (const agent of this.crew(run, 'edit')) {
+      const editOnly = this.writable(run);
+      if (!editOnly.length) return;
+      this.setStatus(run, 'running', `이어서 일하는 중: ${agent.name}`);
+      const outcome = await this.ask<{ summary: string; notes: string[] }>(run, agent, { ...call, schema: EDIT_SCHEMA, prompt: editPrompt(run, agent, await this.changes(run)), editOnly, onEdit });
+      if (!outcome.ok) throw this.stopFor(outcome.reason, `${agent.name}: ${outcome.message}`);
+      this.store.log(run, 'info', `${agent.name}: ${outcome.data.summary}`);
+      run.notes = [...new Set([...run.notes, ...outcome.data.notes.map((note) => `${agent.name}: ${note}`)])];
+    }
+  }
+
+  /** 검증 결과를 검증 에이전트가 읽는다. 실패했으면 찾은 원인을 구현 에이전트에게 넘긴다. */
+  private async checkUp(run: Run, checks: string, call: Pick<HelperCall, 'rulesFile' | 'readAlso' | 'signal'>): Promise<void> {
+    run.checkup = undefined;
+    const { models, efforts } = this.options.settings;
+    const failed = Boolean(run.failureLog);
+    // 작은 일이면 실패했을 때만 원인을 찾게 한다.
+    if (!models.verify || (!failed && run.team?.review === false)) return;
+    this.setStatus(run, 'running', failed ? '검증이 실패한 원인을 찾고 있습니다.' : '검증에서 빠진 확인이 있는지 보고 있습니다.');
+    const { data, problem } = await this.tryAsk<Pick<Checkup, 'summary' | 'items'>>(run, { name: '검증 에이전트', model: models.verify, effort: efforts.verify }, {
+      ...call, schema: CHECKUP_SCHEMA, prompt: checkupPrompt(run, failed, checks, await this.changes(run)),
+    });
+    if (call.signal?.aborted) throw this.stopFor('cancelled', '사용자가 중지했습니다.');
+    if (!data) {
+      run.notes = [...new Set([...run.notes, `검증 에이전트의 답을 받지 못했습니다. ${problem}`])];
+      return;
+    }
+    run.checkup = { failed, by: outsider(models.verify) ?? 'Claude', ...data };
+    if (failed) run.failureLog += `\n\n[검증 에이전트가 찾은 원인. 코드에서 확인하고 쓰세요]\n${data.summary}\n${data.items.map((item) => `- ${item.path} ${item.text}`).join('\n')}`;
+  }
+
+  /** 리뷰에 보낼 변경 내용. 너무 길면 자르고 파일 목록을 붙인다. */
+  private async changes(run: Run): Promise<string> {
+    let text = await this.diff(run);
+    if (!run.folder) for (const name of run.outputs) text += `\n# 결과물: _output/${name}\n${readFileSync(join(this.store.runDir(run.id), 'outputs', name), 'utf8')}\n`;
+    if (text.length <= MAX_DIFF) return text;
+    const files = run.folder ? folders.changedFiles(run).map((file) => file.path) : run.repos.flatMap((state) => state.changedFiles.map((file) => `${state.id}/${file}`));
+    return `${text.slice(0, MAX_DIFF)}\n\n(길어서 잘렸습니다. 아래 목록 중 위에 없는 파일은 Read로 직접 확인하세요)\n${files.join('\n')}`;
+  }
+
+  /** 유동형에서 작은 일로 정했으면 리뷰하지 않는다. */
+  private skipReview(run: Run): boolean {
+    if (run.team?.review !== false) return false;
+    this.store.log(run, 'info', '작은 일로 정해 리뷰를 건너뜁니다');
+    this.setReview(run, '', []);
+    run.reviewers = undefined;
+    return true;
+  }
+
+  /** 리뷰 에이전트와, 함께 보기로 한 AI와 만든 에이전트의 지적을 한곳에 모은다. */
+  private async reviewTogether<F extends Omit<ReviewFinding, 'repo'>>(run: Run, call: Pick<ClaudeCall, 'rulesFile' | 'readAlso'> & { schema: object; prompt: string; signal: AbortSignal }): Promise<{ summary: string; findings: F[] }> {
+    const { models, together } = this.options.settings;
+    const mine = outsider(models.review) ?? 'Claude';
+    // 리뷰를 맡은 AI가 한 번 더 볼 필요는 없다.
+    const helpers = [...together.review.map(otherHelper).filter(({ name }) => name !== mine), ...this.crew(run, 'review')];
+    const [first, others] = await this.together<{ summary: string; findings: F[] }, { summary: string; findings: F[] }>(
+      run, call.signal, () => this.claude(run, { ...call, tools: READ_TOOLS }, 'review'), helpers, (helper) => ({ ...call, prompt: mission(helper) + call.prompt }),
+    );
+    run.reviewers = undefined;
+    if (!helpers.length) return first;
+    const all = [{ name: mine, data: first }, ...others.flatMap(({ name, data }) => (data ? [{ name, data }] : []))];
+    run.reviewers = all.map(({ name }) => name);
+    return {
+      summary: all.map(({ name, data }) => `${name}: ${data.summary}`).join('\n'),
+      findings: all.flatMap(({ name, data }) => data.findings.map((finding) => ({ ...finding, by: name }))),
+    };
+  }
+
+  /** 읽지 못하게 막을 파일. 원본의 위치로 적은 것은 저장소 복사본에서도 막는다. */
+  private hidden(run: Run): string[] {
+    const { privateFiles, privateFolders } = this.options.settings;
+    // 한글 이름은 자모가 나뉜 형태로 저장돼 있을 수 있어 두 형태로 막는다.
+    const rules = [...new Set([...privateFiles, ...privateFolders].flatMap((rule) => [rule, rule.normalize('NFC'), rule.normalize('NFD')]))];
+    return rulesInCopies(rules, run.folder ? [] : run.repos.map((state) => ({ original: this.config(state.id).path, copy: state.worktree })));
+  }
+
+  private reporter(run: Run, who = '') {
+    let last = '';
+    return (kind: 'tool' | 'thinking' | 'error', text: string) => {
+      if (kind === 'thinking' && last === text) return;
+      last = text;
+      this.store.log(run, kind, who + text);
+    };
+  }
+
+  private count(run: Run, usage: Usage): void {
+    run.usage.calls += usage.calls;
+    run.usage.inputTokens += usage.inputTokens;
+    run.usage.outputTokens += usage.outputTokens;
+    run.usage.costUsd += usage.costUsd;
+    this.store.save(run);
+  }
+
+  /** 의견을 낼 AI. 기다리는 동안 지운 에이전트면 없다 */
+  private advisor(model: string): Helper | undefined {
+    if (!model.startsWith(CREW)) return otherHelper(model);
+    const agent = this.options.settings.agents.find((item) => CREW + item.id === model);
+    return agent && toHelper(this.options.dataDir, agent);
+  }
+
+  /** 설정에서 켜 두었거나 의견을 내는 에이전트를 만들었으면 새로 쓴 계획에도 의견을 받는다. */
+  private adviseByDefault(run: Run): void {
+    const { advisors, autoAdvise, agents } = this.options.settings;
+    const { team } = run;
+    const models = [...(autoAdvise && team?.review !== false ? advisors : []), ...agents.filter((agent) => agent.on && agent.job === 'advise' && (!team || team.agents.includes(agent.id))).map((agent) => CREW + agent.id)];
+    if (models.length) run.advising = { models, opinions: [], version: run.plan!.version };
+  }
+
+  /**
+   * 계획 초안을 다른 회사의 AI에게 보여주고, 받은 의견 가운데 맞는 것만 반영한 계획을 돌려준다. 바꿀 것이 없으면 undefined.
+   * 의견을 받지 못해도 초안은 남아 있으므로 작업을 멈추지 않는다.
+   */
+  private async think<T extends object>(run: Run, about: string, call: Pick<ClaudeCall, 'tools' | 'schema' | 'rulesFile' | 'readAlso'> & { signal: AbortSignal }, fresh: (more: string) => Pick<ClaudeCall, 'prompt' | 'resume' | 'forkName'>): Promise<T | undefined> {
+    const advising = run.advising!;
+    const stopIfCancelled = () => {
+      if (call.signal.aborted) throw this.stopFor('cancelled', '사용자가 중지했습니다.');
+    };
+    const left = advising.models.filter((model) => !advising.opinions.some((opinion) => opinion.model === model));
+    if (left.length) {
+      const names = left.map((model) => outsider(model) ?? this.options.settings.agents.find((agent) => CREW + agent.id === model)?.name ?? '지운 에이전트');
+      this.setStatus(run, 'running', `계획을 살펴보고 있습니다: ${names.join(', ')}`);
+      await Promise.all(left.map(async (model, index) => {
+        const name = names[index];
+        const { data, problem } = await this.opinion(run, model, about, call);
+        if (call.signal.aborted) return;
+        advising.opinions.push(data ? { model, name, ...data } : { model, name, summary: '', points: [], problem });
+        this.store.save(run);
+      }));
+      stopIfCancelled();
+    }
+    // 먼저 끝난 순서가 아니라 고른 순서로 보여준다.
+    const opinions = advising.models.map((model) => advising.opinions.find((opinion) => opinion.model === model)!);
+    let merged: (T & { decisions: Decision[] }) | undefined;
+    let problem = '';
+    if (opinions.some((opinion) => opinion.points.length)) {
+      this.setStatus(run, 'running', '받은 의견을 확인해 계획을 다듬고 있습니다.');
+      const merging = { ...call, schema: withDecisions(call.schema) };
+      const prompt = mergePrompt(run, opinions);
+      const resume = this.continuing(run) ? run.planSessionId : undefined;
+      let outcome = await this.claude<T & { decisions: Decision[] }>(run, { ...merging, ...(resume ? { prompt, resume } : fresh(prompt)) }, 'plan');
+      if (!outcome.ok && outcome.reason === 'other' && resume) outcome = await this.claude(run, { ...merging, ...fresh(prompt) }, 'plan');
+      stopIfCancelled();
+      if (outcome.ok) {
+        run.planSessionId = outcome.sessionId || undefined;
+        if (run.plan!.changes.length && !(outcome.data as unknown as Plan).changes.length) problem = '의견을 넣은 계획에 고칠 파일이 하나도 없었습니다.';
+        else merged = outcome.data;
+      } else if (['limit', 'paused', 'login'].includes(outcome.reason)) throw this.stopFor(outcome.reason, outcome.message);
+      else problem = outcome.message;
+    }
+    run.advice = { ...recordAdvice(advising.version, opinions, merged?.decisions), ...(problem && { problem }) };
+    if (!merged) {
+      run.plan!.version = advising.version;
+      return undefined;
+    }
+    const { decisions, ...rest } = merged;
+    return rest as unknown as T;
+  }
+
+  /** 하나가 어떻게 실패해도 나머지 의견과 초안은 남긴다. */
+  private async opinion(run: Run, model: string, about: string, call: Pick<HelperCall, 'rulesFile' | 'readAlso' | 'signal'>): Promise<{ data?: Pick<Opinion, 'summary' | 'points'>; problem: string }> {
+    try {
+      const helper = this.advisor(model);
+      if (!helper) return { problem: '의견을 받기 전에 지운 에이전트입니다.' };
+      return await this.tryAsk<Pick<Opinion, 'summary' | 'points'>>(run, helper, { rulesFile: call.rulesFile, readAlso: call.readAlso, signal: call.signal, schema: ADVICE_SCHEMA, prompt: advicePrompt(run, about, mission(helper)) });
+    } catch (error) {
+      return { problem: (error as Error).message };
+    }
+  }
+
+  /** 계획을 쓴 Claude 대화에 이어서 말할 수 있는지 */
+  private continuing(run: Run): boolean {
+    return Boolean(run.planSessionId && (run.from || !outsider(this.options.settings.models.plan)));
   }
 
   private stopFor(reason: FailureReason, message: string): Stop {
@@ -774,22 +1282,29 @@ export class Pipeline {
   private async analyze(run: Run, signal: AbortSignal): Promise<Stage> {
     const ticket = await this.loadTicket(run);
     this.store.save(run);
-    const outcome = await this.claude<Analysis>(
-      run,
-      {
-        tools: READ_TOOLS,
-        schema: prompts.ANALYSIS_SCHEMA,
-        prompt: prompts.analysisPrompt(ticket, this.options.repos),
-        rulesFile: writeRules(join(this.store.runDir(run.id), 'rules.md'), [], []),
-        signal,
-      },
-      'analyze',
+    const { models, together } = this.options.settings;
+    const mine = outsider(models.analyze);
+    const call = {
+      schema: prompts.ANALYSIS_SCHEMA,
+      prompt: prompts.analysisPrompt(ticket, this.options.repos),
+      rulesFile: writeRules(join(this.store.runDir(run.id), 'rules.md'), [], []),
+    };
+    const [data, looks] = await this.together<Analysis, Analysis>(
+      run, signal, () => this.claude(run, { ...call, tools: READ_TOOLS, signal }, 'analyze'), together.analyze.map(otherHelper).filter(({ name }) => name !== mine), () => call,
     );
-    if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
     const known = new Set(this.options.repos.map((repo) => repo.id));
-    const unknown = outcome.data.repos.filter((repo) => !known.has(repo.id)).map((repo) => repo.id);
+    const unknown = data.repos.filter((repo) => !known.has(repo.id)).map((repo) => repo.id);
     if (unknown.length) run.notes.push(`등록되지 않은 저장소가 필요할 수 있습니다: ${unknown.join(', ')}`);
-    run.analysis = { ...outcome.data, repos: outcome.data.repos.filter((repo) => known.has(repo.id)) };
+    run.analysis = { ...data, repos: data.repos.filter((repo) => known.has(repo.id)) };
+    // 어느 쪽이 맞는지는 사용자가 정한다. 저장소는 승인 화면에서 바꿀 수 있다.
+    const second = looks.flatMap(({ name, data: look }) => {
+      if (!look) return [];
+      const more = look.repos.filter((repo) => known.has(repo.id) && !run.analysis!.repos.some((item) => item.id === repo.id));
+      const other = look.kind === data.kind ? '' : `${name}는 이 일을 "${KINDS[look.kind]}"(으)로 봤습니다. ${look.reason}`;
+      if (!more.length && !other) this.store.log(run, 'info', `${name}도 같은 판단입니다`);
+      return [other, ...more.map((repo) => `${name}는 ${repo.id} 저장소도 필요하다고 봤습니다. ${repo.reason}`)].filter(Boolean);
+    });
+    run.notes = [...new Set([...run.notes, ...second])];
     if (run.analysis.kind === 'not_dev') throw new Stop('done', `개발 건이 아니라고 판단했습니다. ${run.analysis.reason}`);
     if (this.wantsCode(run) && run.analysis.repos.length === 0) {
       throw new Stop('done', `등록된 저장소에서 할 수 있는 작업을 찾지 못했습니다. ${run.analysis.reason}`);
@@ -831,20 +1346,39 @@ export class Pipeline {
   }
 
   private async plan(run: Run, signal: AbortSignal): Promise<Stage> {
-    const ticket = await this.loadTicket(run);
+    // 함께 고민할 때는 초안을 쓸 때 읽은 티켓을 그대로 쓴다. 다시 읽으면 그 사이 바뀐 것을 승인할 때 알릴 수 없다.
+    const ticket = run.advising ? this.savedTicket(run) : await this.loadTicket(run);
     await this.setUpWorktrees(run);
     const call = { tools: READ_TOOLS, schema: prompts.PLAN_SCHEMA, rulesFile: this.rules(run), signal };
-    const fresh = () =>
-      prompts.planPrompt(ticket, run.analysis!, run, this.options.repos) + (run.feedback ? `\n\n${prompts.replanPrompt(run)}` : '');
-    let outcome = run.planSessionId && run.feedback
-      ? await this.claude<Omit<Plan, 'version'>>(run, { ...call, prompt: prompts.replanPrompt(run), resume: run.planSessionId }, 'plan')
-      : await this.claude<Omit<Plan, 'version'>>(run, { ...call, prompt: fresh() }, 'plan');
-    if (!outcome.ok && outcome.reason === 'other' && run.planSessionId) {
-      this.store.log(run, 'info', '이전 대화를 이어가지 못해 새로 계획합니다');
-      outcome = await this.claude<Omit<Plan, 'version'>>(run, { ...call, prompt: fresh() }, 'plan');
+    const first = () => prompts.planPrompt(ticket, run.analysis!, run, this.options.repos);
+    if (!run.advising) {
+      const fresh = () => first() + (run.wishes?.length ? `\n\n${wishesBlock(run)}` : '') + (run.feedback ? `\n\n${prompts.replanPrompt(run)}` : '');
+      const resuming = this.continuing(run) && Boolean(run.feedback);
+      let outcome = resuming
+        ? await this.claude<Omit<Plan, 'version'>>(run, { ...call, prompt: prompts.replanPrompt(run), resume: run.planSessionId }, 'plan')
+        : await this.claude<Omit<Plan, 'version'>>(run, { ...call, prompt: fresh() }, 'plan');
+      if (!outcome.ok && outcome.reason === 'other' && resuming) {
+        this.store.log(run, 'info', '이전 대화를 이어가지 못해 새로 계획합니다');
+        outcome = await this.claude<Omit<Plan, 'version'>>(run, { ...call, prompt: fresh() }, 'plan');
+      }
+      if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
+      run.planSessionId = outcome.sessionId || undefined;
+      await this.settlePlan(run, outcome.data, (run.plan?.version ?? 0) + 1);
+      run.feedback = '';
+      this.adviseByDefault(run);
     }
-    if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
-    const plan: Plan = { ...outcome.data, version: (run.plan?.version ?? 0) + 1 };
+    if (run.advising) {
+      const better = await this.think<Omit<Plan, 'version'>>(run, prompts.adviceAbout(ticket, run, this.options.repos), call, (more) => ({ prompt: `${first()}\n\n${more}` }));
+      if (better) await this.settlePlan(run, better, run.advising.version);
+      run.advising = undefined;
+    }
+    throw new Stop('awaiting_approval', '계획을 확인하고 승인해 주세요.');
+  }
+
+  /** 고칠 수 없는 파일을 뺀 계획을 작업에 적는다. */
+  private async settlePlan(run: Run, written: Omit<Plan, 'version'> & { team?: TeamAnswer }, version: number): Promise<void> {
+    const { team, ...rest } = written;
+    const plan: Plan = { ...rest, version };
     const selected = new Set(run.repos.map((repo) => repo.id));
     const invalid = plan.changes.filter(
       (change) => !selected.has(change.repo) || !safePath(change.path) || (change.to !== undefined && change.to !== '' && !safePath(change.to)),
@@ -859,10 +1393,8 @@ export class Pipeline {
     }
     // 분석 때는 코드 수정이 아니라고 봤어도 계획에 파일이 있으면 브랜치와 검증이 필요하다.
     if (plan.changes.length && !this.wantsCode(run)) run.analysis!.kind = 'both';
+    this.planTeam(run, team, plan);
     run.plan = plan;
-    run.planSessionId = outcome.sessionId;
-    run.feedback = '';
-    throw new Stop('awaiting_approval', '계획을 확인하고 승인해 주세요.');
   }
 
   private async prepare(run: Run, state: RepoState, files: string[], signal: AbortSignal): Promise<void> {
@@ -951,6 +1483,7 @@ export class Pipeline {
           state.commitBody = message.body;
         }
       }
+      await this.finishing(run, { rulesFile: this.rules(run), signal }, (path) => edited.add(path));
       run.notes = [...new Set([...run.notes, ...outcome.data.notes, ...(await this.uncommittable(run, edited))])];
     } catch (error) {
       // 이어서 할 때 그 사이 사용자가 고쳤는지 알 수 있게 남긴다.
@@ -1015,6 +1548,7 @@ export class Pipeline {
       this.store.save(run);
     }
     run.failureLog = failures.trim();
+    await this.checkUp(run, prompts.repoChecks(run), { rulesFile: this.rules(run), signal });
     if (run.failureLog) {
       if (run.fixAttempts >= this.options.settings.maxFixAttempts) {
         throw new Stop('failed', `자동 수정 ${run.fixAttempts}번 뒤에도 검증이 실패했습니다. 커밋하지 않았습니다.`);
@@ -1067,6 +1601,13 @@ export class Pipeline {
     return failures;
   }
 
+  /** 결과물 폴더를 링크로 바꿔 두었으면 밖에 쓰게 되므로 진짜 폴더로 되돌린다. */
+  private outputFolder(run: Run): void {
+    const folder = join(run.workspace, '_output');
+    dropLinks(folder);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+  }
+
   private collectOutputs(run: Run): void {
     const source = join(run.workspace, '_output');
     const target = join(this.store.runDir(run.id), 'outputs');
@@ -1099,21 +1640,11 @@ export class Pipeline {
   }
 
   private async review(run: Run, signal: AbortSignal): Promise<Stage> {
-    let text = await this.diff(run);
-    for (const name of run.outputs) {
-      text += `\n# 결과물: _output/${name}\n${readFileSync(join(this.store.runDir(run.id), 'outputs', name), 'utf8')}\n`;
-    }
-    if (text.length > MAX_DIFF) {
-      const files = run.repos.flatMap((state) => state.changedFiles.map((file) => `${state.id}/${file}`));
-      text = `${text.slice(0, MAX_DIFF)}\n\n(길어서 잘렸습니다. 아래 목록 중 위에 없는 파일은 Read로 직접 확인하세요)\n${files.join('\n')}`;
-    }
-    const outcome = await this.claude<{ summary: string; findings: ReviewFinding[] }>(
-      run,
-      { tools: READ_TOOLS, schema: prompts.REVIEW_SCHEMA, prompt: prompts.reviewPrompt(this.savedTicket(run), run, text), rulesFile: this.rules(run), signal },
-      'review',
-    );
-    if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
-    this.setReview(run, outcome.data.summary, outcome.data.findings);
+    if (this.skipReview(run)) return 'commit';
+    const { summary, findings } = await this.reviewTogether<ReviewFinding>(run, {
+      schema: prompts.REVIEW_SCHEMA, prompt: prompts.reviewPrompt(this.savedTicket(run), run, await this.changes(run)), rulesFile: this.rules(run), signal,
+    });
+    this.setReview(run, summary, findings);
     return 'commit';
   }
 
@@ -1121,7 +1652,7 @@ export class Pipeline {
 
   /** 첨부 이미지는 사용자 폴더에 섞이지 않게 앱의 폴더에 받는다. */
   private async folderTickets(run: Run, said: string): Promise<{ tickets: TicketMaterial[]; readAlso: string[] }> {
-    const tickets = run.ticket.key ? [await this.loadTicket(run)] : [];
+    const tickets = run.ticket.key ? [run.advising ? this.savedTicket(run) : await this.loadTicket(run)] : [];
     const directory = join(run.workspace, '_ticket');
     for (const key of (run.tickets ?? []).filter((item) => item !== run.ticket.key && said.includes(item))) {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -1155,28 +1686,112 @@ export class Pipeline {
   }
 
   private async planFolder(run: Run, signal: AbortSignal): Promise<Stage> {
-    type Result = Omit<Plan, 'version' | 'changes'> & { answer: string; changes: Omit<Plan['changes'][number], 'repo'>[] };
     // 지금까지 명령어만 썼으면 읽기만 하는 방식과 답변 형식을 아직 모르는 대화다.
-    const untold = !run.plan;
-    const resuming = Boolean(run.planSessionId && run.feedback);
+    const untold = !run.plan || run.bare;
+    const resuming = this.continuing(run) && Boolean(run.feedback);
     const { tickets, readAlso } = await this.folderTickets(run, resuming ? run.feedback : this.said(run));
     this.store.save(run);
     const call = { tools: READ_TOOLS, schema: folderPrompts.FOLDER_PLAN_SCHEMA, rulesFile: this.folderRules(run), readAlso, signal };
-    const fresh = () =>
-      [folderPrompts.folderPlanPrompt(tickets, run, this.options.repos), ...(run.feedback ? [folderPrompts.folderHistory(run), folderPrompts.folderReplanPrompt(run, [])] : [])].filter(Boolean).join('\n\n');
-    const first = () => ({ ...call, prompt: fresh(), ...(run.from && { prompt: folderPrompts.RESUMED + fresh(), resume: run.from, forkName: run.ticket.summary }) });
-    let outcome = await this.claude<Result>(
-      run,
-      resuming ? { ...call, prompt: untold ? folderPrompts.RESUMED + folderPrompts.folderPlanPrompt(tickets, run, this.options.repos) : folderPrompts.folderReplanPrompt(run, tickets), resume: run.planSessionId } : first(),
-      'plan',
-    );
-    if (!outcome.ok && outcome.reason === 'other' && resuming) {
-      this.store.log(run, 'info', '이전 대화를 이어가지 못해 새로 시작합니다');
-      outcome = await this.claude<Result>(run, first(), 'plan');
+    const start = () => folderPrompts.folderPlanPrompt(tickets, run, this.options.repos);
+    const missed = resuming && !run.bare ? folderPrompts.missedTurns(run.talk?.slice(0, -1)) : '';
+    const more = missed && `\n\n${missed}`;
+    const begin = (...more: string[]) => {
+      const prompt = [start(), ...more].filter(Boolean).join('\n\n');
+      return run.from ? { prompt: folderPrompts.RESUMED + prompt, resume: run.from, forkName: run.ticket.summary } : { prompt };
+    };
+    if (!run.advising) {
+      const first = () => ({ ...call, ...begin(...(run.feedback ? [folderPrompts.folderHistory(run), folderPrompts.folderReplanPrompt(run, [])] : [])) });
+      let outcome = await this.claude<FolderPlan>(
+        run,
+        resuming ? { ...call, prompt: untold ? folderPrompts.RESUMED + [start(), run.bare ? folderPrompts.folderHistory(run) : ''].filter(Boolean).join('\n\n') + more : folderPrompts.folderReplanPrompt(run, tickets) + more, resume: run.planSessionId } : first(),
+        'plan',
+      );
+      if (!outcome.ok && outcome.reason === 'other' && resuming) {
+        this.store.log(run, 'info', '이전 대화를 이어가지 못해 새로 시작합니다');
+        outcome = await this.claude<FolderPlan>(run, first(), 'plan');
+      }
+      if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
+      run.planSessionId = outcome.sessionId || undefined;
+      run.bare = undefined;
+      for (const turn of run.talk ?? []) delete turn.apart;
+      await this.settleFolderPlan(run, outcome.data, (run.plan?.version ?? 0) + 1);
+      run.feedback = '';
+      // 답만 하는 요청에는 의견을 받지 않는다.
+      if (!run.answer) this.adviseByDefault(run);
     }
-    if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
-    const { answer, changes, ...rest } = outcome.data;
-    const plan: Plan = { ...rest, version: (run.plan?.version ?? 0) + 1, changes: [] };
+    if (run.advising) {
+      const better = await this.think<FolderPlan>(run, folderPrompts.folderAdviceAbout(tickets, run), call, (more) => begin(folderPrompts.folderHistory(run), more));
+      if (better) await this.settleFolderPlan(run, better, run.advising.version);
+      run.advising = undefined;
+    }
+    if (run.answer) throw new Stop('done', '답을 정리했습니다. 이번에 고친 파일은 없습니다.');
+    throw new Stop('awaiting_approval', '계획을 확인하고 승인해 주세요.');
+  }
+
+  /** 같은 질문에 여러 AI가 서로의 답을 모른 채 따로 답한다. 하나가 실패해도 나머지 답은 보여준다. */
+  private async compare(run: Run, signal: AbortSignal): Promise<Stage> {
+    const { settings } = this.options;
+    const { models, merge } = run.comparing!;
+    const turn = run.talk!.at(-1)!;
+    turn.apart = true;
+    const { tickets, readAlso } = await this.folderTickets(run, this.said(run));
+    this.store.save(run);
+    const about = [await this.pastTalk(run), folderPrompts.folderHistory(run), ...tickets.map(prompts.ticketBlock)].filter(Boolean).join('\n\n');
+    const call = { schema: TAKE_SCHEMA, rulesFile: this.folderRules(run), readAlso, signal };
+    type Answer = Pick<Take, 'headline' | 'answer' | 'caution'>;
+    const stopIfCancelled = () => {
+      if (signal.aborted) throw this.stopFor('cancelled', '사용자가 중지했습니다.');
+    };
+
+    if (merge !== undefined) {
+      this.setStatus(run, 'running', '받은 답을 하나로 합치고 있습니다.');
+      const outcome = await this.ask<Answer>(run, planner(settings), { ...call, prompt: combinePrompt(turn.ask, about, mergeable(turn), merge) });
+      stopIfCancelled();
+      if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
+      if (!matches(TAKE_SCHEMA, outcome.data) || !outcome.data.answer.trim()) throw new Stop('failed', '합친 답이 정해진 형식이 아니었습니다. 다시 실행하거나 받은 답 가운데 하나를 골라주세요.');
+      const merged = { model: MERGED, name: '합친 답', ...outcome.data };
+      turn.takes = [...turn.takes!.filter((take) => take.model !== MERGED), merged];
+      this.settle(run, turn, merged);
+      throw new Stop('done', '답을 하나로 합쳤습니다.');
+    }
+
+    // 멈췄다 이어서 하면 이미 받은 답은 다시 묻지 않는다.
+    turn.takes = (turn.takes ?? []).filter((take) => !take.problem);
+    const prompt = comparePrompt(turn.ask, about);
+    await Promise.all(models.filter((model) => !turn.takes!.some((take) => take.model === model)).map(async (model) => {
+      const who = answerer(model, settings);
+      const { data, problem } = await this.tryAsk<Answer>(run, who, { ...call, prompt });
+      if (signal.aborted) return;
+      const empty = { headline: '', answer: '', caution: '' };
+      turn.takes!.push({ model, name: who.name, ...(data?.answer.trim() ? data : { ...empty, problem: problem || '답이 비어 있었습니다.' }) });
+      // 먼저 끝난 순서가 아니라 고른 순서로 보여준다.
+      turn.takes!.sort((a, b) => models.indexOf(a.model) - models.indexOf(b.model));
+      this.store.save(run);
+    }));
+    stopIfCancelled();
+    const count = mergeable(turn).length;
+    if (!count) throw new Stop('failed', '답을 하나도 받지 못했습니다. 아래에서 이유를 확인해 주세요.');
+    run.comparing = undefined;
+    run.feedback = '';
+    throw new Stop('done', count > 1 ? `답 ${count}개를 받았습니다. 하나를 고르거나 합쳐 달라고 하세요.` : '답을 하나만 받았습니다. 이 답으로 정하거나 이어서 물어보세요.');
+  }
+
+  /** 이어받은 지난 대화. 읽지 못해도 묻는 일은 계속한다. */
+  private async pastTalk(run: Run): Promise<string> {
+    if (!run.from || !this.options.pastTurns) return '';
+    try {
+      const turns = await this.options.pastTurns(run.from);
+      return turns.length ? `[Claude Code에서 나눈 지난 대화]\n${talkText(turns).slice(-MAX_PAST)}` : '';
+    } catch (error) {
+      this.store.log(run, 'error', `지난 대화를 읽지 못해 빼고 묻습니다: ${(error as Error).message}`);
+      return '';
+    }
+  }
+
+  /** 고칠 수 없는 파일을 뺀 계획이나 답을 작업에 적는다. */
+  private async settleFolderPlan(run: Run, written: FolderPlan & { team?: TeamAnswer }, version: number): Promise<void> {
+    const { answer, changes, team, ...rest } = written;
+    const plan: Plan = { ...rest, version, changes: [] };
     const repo = basename(run.folder!);
     for (const change of changes) {
       const checked = [change.path, ...(change.to ? [change.to] : [])].map((path) => ({ path, ...folders.editablePath(run.folder!, path) }));
@@ -1185,18 +1800,15 @@ export class Pipeline {
       else plan.changes.push({ ...change, repo });
     }
     run.plan = plan;
-    run.planSessionId = outcome.sessionId;
-    run.feedback = '';
     // 새로 고칠 때만 지난 결과를 비운다. 답만 했으면 앞서 고친 결과를 계속 보여준다.
-    if (plan.changes.length) Object.assign(run, { findings: [], reviewSummary: '', failureLog: '', fixAttempts: 0, checks: [], notes: [] });
+    if (plan.changes.length) Object.assign(run, { findings: [], reviewSummary: '', checkup: undefined, failureLog: '', fixAttempts: 0, checks: [], notes: [] });
     run.analysis = { kind: plan.changes.length ? 'code' : 'investigate', reason: '', branchSlug: '', repos: [] };
+    this.planTeam(run, plan.changes.length ? team : undefined, plan);
     // 고칠 파일을 모두 뺐다면 왜 고칠 수 없는지도 함께 알린다.
     const dropped = changes.length ? `\n\n${plan.risks.map((risk) => `- ${risk}`).join('\n')}` : '';
     run.answer = plan.changes.length ? '' : (answer.trim() || plan.summary) + dropped;
     this.reply(run, run.answer || plan.summary);
-    if (run.answer) throw new Stop('done', '답을 정리했습니다. 이번에 고친 파일은 없습니다.');
-    run.places = await folders.findPlaces(run.folder!, plan.changes.map((change) => change.path));
-    throw new Stop('awaiting_approval', '계획을 확인하고 승인해 주세요.');
+    if (!run.answer) run.places = await folders.findPlaces(run.folder!, plan.changes.map((change) => change.path));
   }
 
   /** 대화 칸에 적은 Claude Code 명령어를 실행한다. */
@@ -1218,6 +1830,8 @@ export class Pipeline {
         'plan',
       );
       if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
+      // Codex나 Gemini가 답하던 대화에는 이어 쓸 Claude 대화가 없다.
+      if (!resume && run.plan) run.bare = true;
       run.planSessionId = outcome.sessionId;
       run.feedback = '';
       run.answer = /^Shell command .*failed for pattern/.test(outcome.data)
@@ -1355,6 +1969,7 @@ export class Pipeline {
       run.notes = [...new Set([...run.notes, ...outcome.data.notes, ...rejected.map((path) => `계획에 없어 처리하지 않은 삭제·이동: ${path}`)])];
       more = outcome.data.moreFiles;
       this.reply(run, outcome.data.summary);
+      await this.finishing(run, { rulesFile: this.folderRules(run), readAlso, signal });
     } finally {
       // 중간에 멈춰도 어디까지 앱이 고쳤는지 남겨야 되돌릴 수 있다.
       folders.recordEdits(run);
@@ -1397,6 +2012,8 @@ export class Pipeline {
       }
     }
     run.failureLog = failures.trim();
+    const checks = prompts.finishedChecks(run.checks, folderPrompts.uncheckedFiles(run, this.options.repos));
+    await this.checkUp(run, checks, { rulesFile: this.folderRules(run), signal });
     if (!run.failureLog) return 'review';
     if (run.fixAttempts >= this.options.settings.maxFixAttempts) {
       throw new Stop('failed', `자동 수정 ${run.fixAttempts}번 뒤에도 검증이 실패했습니다. 고친 파일은 그대로 있습니다.`);
@@ -1407,19 +2024,13 @@ export class Pipeline {
   }
 
   private async reviewFolder(run: Run, signal: AbortSignal): Promise<Stage> {
-    const { tickets, readAlso } = await this.folderTickets(run, this.said(run));
-    let text = await this.diff(run);
-    if (text.length > MAX_DIFF) {
-      const files = folders.changedFiles(run).map((file) => file.path);
-      text = `${text.slice(0, MAX_DIFF)}\n\n(길어서 잘렸습니다. 아래 목록 중 위에 없는 파일은 Read로 직접 확인하세요)\n${files.join('\n')}`;
+    if (!this.skipReview(run)) {
+      const { tickets, readAlso } = await this.folderTickets(run, this.said(run));
+      const { summary, findings } = await this.reviewTogether<Omit<ReviewFinding, 'repo'>>(run, {
+        schema: folderPrompts.FOLDER_REVIEW_SCHEMA, prompt: folderPrompts.folderReviewPrompt(tickets, run, await this.changes(run)), rulesFile: this.folderRules(run), readAlso, signal,
+      });
+      this.setReview(run, summary, findings.map((finding) => ({ ...finding, repo: basename(run.folder!) })));
     }
-    const outcome = await this.claude<{ summary: string; findings: Omit<ReviewFinding, 'repo'>[] }>(
-      run,
-      { tools: READ_TOOLS, schema: folderPrompts.FOLDER_REVIEW_SCHEMA, prompt: folderPrompts.folderReviewPrompt(tickets, run, text), rulesFile: this.folderRules(run), readAlso, signal },
-      'review',
-    );
-    if (!outcome.ok) throw this.stopFor(outcome.reason, outcome.message);
-    this.setReview(run, outcome.data.summary, outcome.data.findings.map((finding) => ({ ...finding, repo: basename(run.folder!) })));
     run.feedback = '';
     const serious = run.findings.filter((finding) => finding.severity === 'high').length;
     throw new Stop('done', `원본 파일 ${folders.changedFiles(run).length}개를 고쳤습니다. 커밋은 하지 않았습니다.${serious ? ` 리뷰에서 심각한 지적이 ${serious}건 나왔습니다.` : ''}`);
@@ -1427,7 +2038,8 @@ export class Pipeline {
 
   private setReview(run: Run, summary: string, findings: ReviewFinding[]): void {
     const order = { high: 0, medium: 1, low: 2 };
-    run.findings = findings.sort((a, b) => order[a.severity] - order[b.severity]);
+    // 여럿이 같은 곳을 짚으면 나란히 보이게 한다.
+    run.findings = findings.sort((a, b) => order[a.severity] - order[b.severity] || `${a.repo}/${a.file}`.localeCompare(`${b.repo}/${b.file}`) || a.line - b.line);
     run.reviewSummary = summary;
   }
 

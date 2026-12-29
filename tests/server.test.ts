@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { DEFAULT_SETTINGS } from '../src/config.ts';
-import { Connection } from '../src/connection.ts';
+import { Connection, ConnectionError } from '../src/connection.ts';
 import type { ClaudeStatus } from '../src/connection.ts';
 import { createDemoRepos, createDemoSessions, DemoTickets, FAKE_CLAUDE } from '../src/demo/demo.ts';
+import { lineupOf } from '../src/lineup.ts';
+import { Llms, terminalScript } from '../src/llms.ts';
 import { Pipeline } from '../src/pipeline.ts';
 import { cleanEnv } from '../src/process.ts';
 import { saveGuide } from '../src/rules.ts';
@@ -46,10 +49,23 @@ const setup = new Setup({
   claude: async () => claude,
   commands: { tools: ['/usr/bin/true'], claude: ['/bin/sh', '-c', 'sleep 0.5; echo 연결 안 됨 >&2; exit 7'], login: ['/bin/sh', '-c', `echo x >> ${logins}; exec sleep 30`] },
 });
+let savedKey = '';
+const opened: string[] = [];
+let codex = { installed: false, ready: false };
+const llms = new Llms({
+  keys: { read: async () => savedKey, write: async (key) => void (savedKey = key) },
+  shellKey: async () => '',
+  terminal: async (script) => void opened.push(script),
+  checkKey: async (key) => { if (key.startsWith('bad')) throw new ConnectionError('받아 주지 않았습니다.'); },
+  claude: async () => ({ ok: true, message: '' }),
+  codex: async () => codex,
+  antigravity: async () => ({ installed: false, ready: false }),
+  geminiBinary: process.execPath,
+});
 let installer = async () => ({ file: join(root, '설치.dmg'), size: 1000 });
 const revealed: string[] = [];
 const server = createApp({
-  folders, sessions, store, pipeline, tickets, repos, dataDir, demo: true, connection, setup,
+  folders, sessions, store, pipeline, tickets, repos, dataDir, demo: true, connection, llms, setup,
   makeInstaller: () => installer(),
   reveal: (file) => void revealed.push(file),
 });
@@ -106,6 +122,36 @@ test('작업을 시작하고 상태를 읽는다', async () => {
   assert.equal(state.runs[0].status, 'done');
   assert.equal((await send('POST', `/api/runs/${id}/constructor`, own(), '{}')).status, 404);
   assert.equal((await send('GET', `/api/runs/${id}/outputs/..%2frun.json`)).status, 404);
+});
+
+test('일하는 방식을 고르면 저장하고, 모르는 값은 거절한다', async () => {
+  const flow = async () => JSON.parse((await send('GET', '/api/state')).text).flow;
+  assert.equal(await flow(), 'fixed');
+  assert.equal((await send('POST', '/api/flow', own(), JSON.stringify({ flow: 'flexible' }))).status, 200);
+  assert.deepEqual([await flow(), JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8')).flow], ['flexible', 'flexible']);
+  assert.equal((await send('POST', '/api/flow', own(), JSON.stringify({ flow: 'x' }))).status, 409);
+  await send('POST', '/api/flow', own(), JSON.stringify({ flow: 'fixed' }));
+});
+
+test('쓰기로 한 LLM과 단계마다 맡은 LLM을 알려주고, 설정을 바꾸면 열린 화면에도 보낸다', async () => {
+  const { lineup } = JSON.parse((await send('GET', '/api/state')).text);
+  assert.deepEqual([lineup.llms, lineup.stages.plan], [['claude'], 'claude']);
+  const agents = [{ id: 'my-1', name: '꺼 둔 것', job: 'review' as const, model: 'gemini', effort: '', on: false }];
+  const mixed = lineupOf({ ...DEFAULT_SETTINGS, models: { ...DEFAULT_SETTINGS.models, implement: 'antigravity' }, together: { analyze: ['codex:x'], review: [] }, agents });
+  assert.deepEqual([mixed.llms, mixed.stages.implement, mixed.stages.verify, mixed.stages.commit], [['claude', 'codex', 'antigravity'], 'antigravity', 'antigravity', 'antigravity']);
+  const told = await new Promise<string>((resolve, reject) => {
+    const watching = request({ host: '127.0.0.1', port, path: '/api/events', headers: { Host: `127.0.0.1:${port}` } }, (response) => {
+      let text = '';
+      response.on('data', (chunk) => {
+        text += chunk;
+        if (text.includes('event: lineup')) { resolve(text); watching.destroy(); }
+      });
+      DEFAULT_SETTINGS.advisors = ['codex'];
+      store.emit('settings');
+    });
+    watching.on('error', reject).end();
+  }).finally(() => { DEFAULT_SETTINGS.advisors = []; });
+  assert.match(told, /"llms":\["claude","codex"\]/);
 });
 
 test('캐릭터는 PNG만 받는다', async () => {
@@ -228,6 +274,53 @@ test('설치 파일을 만들면 Finder에서 보여주고, 만들지 못하면 
   assert.equal(failed.status, 409);
   assert.match(failed.text, /만들지 못했습니다/);
   assert.equal(revealed.length, 1);
+});
+
+test('LLM 연결: 정해 둔 로그인 명령만 터미널에서 열고, Gemini 키는 확인한 뒤에만 저장한다', async () => {
+  const look = async (id: string) => JSON.parse((await send('GET', `/api/llms/${id}`)).text);
+  const post = (id: string, body = {}) => send('POST', `/api/llms/${id}`, own(), JSON.stringify(body));
+  assert.equal((await send('POST', '/api/llms/codex', { ...own(), Origin: 'http://evil.example' }, '{}')).status, 403);
+  assert.equal((await post('other')).status, 404);
+  assert.equal(opened.length, 0);
+
+  assert.deepEqual(await look('codex'), { installed: false, ready: false });
+  assert.equal((await post('codex')).status, 200);
+  assert.match(opened[0], /codex[^]*codex login/);
+  assert.match(opened[0], /brew install/);
+  codex = { installed: true, ready: false };
+  await post('codex');
+  assert.doesNotMatch(opened[1], /brew install/, '설치돼 있으면 로그인만 한다');
+  await post('claude');
+  assert.match(opened[2], /claude auth login/);
+  await post('antigravity');
+  assert.match(opened[3], /antigravity\.google\/cli\/install\.sh[^]*agy login/);
+
+  assert.equal((await post('gemini')).status, 409);
+  assert.deepEqual(await look('gemini'), { installed: true, ready: false, saved: false });
+  for (const key of ['짧음', `bad${'x'.repeat(30)}`, `"; rm ${'x'.repeat(30)}`]) assert.equal((await post('gemini', { key })).status, 409);
+  assert.equal(savedKey, '');
+  const answer = await post('gemini', { key: ` ${'k'.repeat(39)}\n` });
+  assert.deepEqual([answer.status, savedKey, JSON.parse(answer.text)], [200, 'k'.repeat(39), { installed: true, ready: true, saved: true }]);
+  assert.equal(await llms.geminiKey(), savedKey);
+  assert.equal(opened.length, 4);
+});
+
+test('터미널에서 실행할 글은 앱과 같은 환경에서 돌고, 실패하면 알려준다', () => {
+  const home = temporary("ll'm");
+  const run = (code: number) => {
+    writeFileSync(join(home, 'codex'), `#!/bin/bash\necho "$@ [$CODEX_HOME] [$HOME]"\nexit ${code}\n`, { mode: 0o755 });
+    const file = join(home, 'login.command');
+    writeFileSync(file, terminalScript('codex', false, { HOME: home, PATH: `${home}:/usr/bin:/bin` }), { mode: 0o700 });
+    const { stdout } = spawnSync(file, [], { env: { HOME: home, PATH: '/usr/bin:/bin', CODEX_HOME: '/다른 곳', TERM: 'dumb' }, encoding: 'utf8' });
+    assert.equal(existsSync(file), false, '실행한 파일은 남기지 않는다');
+    return stdout;
+  };
+  const good = run(0);
+  assert.ok(good.includes(`login [] [${home}]`), good);
+  assert.match(good, /다 됐습니다/);
+  const bad = run(1);
+  assert.match(bad, /로그인을 끝내지 못했습니다/);
+  assert.doesNotMatch(bad, /다 됐습니다/);
 });
 
 test('준비 안내: 없는 것을 알려주고, 실패는 그 단계에만 남기고, 로그인은 다시 시작할 수 있다', async () => {

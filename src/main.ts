@@ -2,14 +2,16 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { antigravityStatus } from './antigravity.ts';
 import { expandHome, loadRepos, loadSettings, saveSettings } from './config.ts';
 import { Connection, ConnectionError, keychain } from './connection.ts';
 import { openInDesktop } from './desktop.ts';
-import { createDemoRepos, createDemoSessions, DemoTickets, FAKE_CLAUDE } from './demo/demo.ts';
+import { createDemoRepos, createDemoSessions, DemoTickets, FAKE_ADVISOR, FAKE_CLAUDE } from './demo/demo.ts';
 import { Folders } from './folder.ts';
 import { INSTALLED, loginPath, REAL_DIR, ROOT } from './installed.ts';
 import { makeInstaller } from './installer.ts';
 import { Jira } from './jira.ts';
+import { Llms } from './llms.ts';
 import { Pipeline } from './pipeline.ts';
 import { cleanEnv, runtimeEnv } from './process.ts';
 import { createApp } from './server.ts';
@@ -24,6 +26,7 @@ const REPOS = join(ROOT, 'config/repos.json');
 process.env.PATH = INSTALLED ? loginPath() : `${process.env.PATH}:${join(homedir(), '.local/bin')}`;
 const pipelines: Pipeline[] = [];
 const setup = new Setup();
+const llms = new Llms();
 /** 이 앱이 쓰는 포트. 검증 명령이 접속하지 못하게 막는다 */
 const ports: number[] = [];
 
@@ -92,11 +95,18 @@ async function launch(demo: boolean): Promise<string> {
   const pipeline = new Pipeline({
     store, settings, repos, tickets, dataDir, env, notify, ports,
     claudeBinary: demo ? FAKE_CLAUDE : undefined,
+    codexBinary: demo ? FAKE_ADVISOR : undefined,
+    antigravityBinary: demo ? FAKE_ADVISOR : undefined,
+    gemini: demo ? { binary: FAKE_ADVISOR, key: async () => 'demo' } : { key: llms.geminiKey },
     openSession,
+    pastTurns: async (session) => {
+      await sessions.refresh();
+      return (await sessions.turns(session, 20)).turns;
+    },
   });
   // 연습 모드의 가짜 Claude가 사용자의 파일을 건드리지 않게 연습용 폴더만 고르게 한다.
   const folders = new Folders({ dataDir, settings, root: demo ? join(dataDir, 'repos') : homedir(), rootAllowed: demo });
-  const server = createApp({ folders, sessions, openSession, store, pipeline, tickets, repos, dataDir, demo, connection, setup, openReal: demo ? openReal : undefined, makeInstaller, reveal });
+  const server = createApp({ folders, sessions, openSession, store, pipeline, tickets, repos, dataDir, demo, connection, llms, setup, openReal: demo ? openReal : undefined, makeInstaller, reveal });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', (error: NodeJS.ErrnoException) => reject(error.code === 'EADDRINUSE' ? new AlreadyRunning(url) : error));
@@ -107,6 +117,8 @@ async function launch(demo: boolean): Promise<string> {
   if (!demo && reposProblem) notify('저장소 목록을 읽지 못했습니다', 'Jira 연결 창에서 이유를 볼 수 있습니다. 폴더를 골라서 하는 일은 그대로 됩니다.');
   // 포트를 잡은 뒤에 복구해야 먼저 켜진 앱의 작업을 끝내지 않는다.
   await pipeline.recover();
+  // 모델 목록을 받는 데 몇 초 걸려, 에이전트 설정을 열기 전에 받아 둔다.
+  if (!demo) void antigravityStatus();
   console.log(`${demo ? '연습 모드로 ' : ''}실행했습니다: ${url}\n끝내려면 Ctrl+C를 누르세요.`);
   return url;
 }

@@ -15,12 +15,26 @@
         <p>하네스 기반 업무 자동화</p>
       </div>
       <span id="demo" class="tag" hidden>연습 모드</span>
-      <nav aria-label="설정">
+      <button id="menu-open" type="button" popovertarget="menu" aria-label="메뉴" title="메뉴">
+        <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14" /></svg>
+      </button>
+      <nav id="menu" popover aria-label="메뉴">
+        <div class="menu-row">
+          <span>일하는 방식</span>
+          <div id="flow" role="group" aria-label="일하는 방식" hidden>
+            <button type="button" value="fixed" title="모든 일을 정해진 순서대로 끝까지 거칩니다">고정형</button>
+            <button type="button" value="flexible" title="작은 일은 리뷰를 건너뛰고, 만든 에이전트는 필요할 때만 부릅니다">유동형</button>
+          </div>
+        </div>
+        <hr />
         <button id="agents" type="button">에이전트 설정</button>
-        <button id="theme" type="button">테마</button>
+        <button id="llms" type="button">LLM 연결</button>
+        <button id="connections" type="button">Jira 연결 <span class="value"><span class="dot"></span><span id="jira-state"></span></span></button>
+        <hr />
+        <button id="theme" type="button">테마 <span id="theme-name" class="value"></span></button>
         <button id="characters" type="button">캐릭터 바꾸기</button>
+        <hr />
         <button id="installer" type="button">설치 파일</button>
-        <button id="connections" type="button"><span class="dot"></span><span id="jira-state">Jira 연결</span></button>
       </nav>
     </header>
     <aside id="sidebar" aria-label="대화와 티켓 목록">
@@ -55,6 +69,7 @@
             <textarea id="request" rows="1" aria-label="할 말" role="combobox" aria-controls="commands" aria-expanded="false" aria-autocomplete="list"></textarea>
             <div class="row">
               <button id="folder" type="button" class="folder-pick"></button>
+              <button id="compare" type="button" class="folder-pick" aria-pressed="false" hidden></button>
               <div id="hints"></div>
               <button type="submit" class="primary">보내기</button>
             </div>

@@ -60,14 +60,21 @@ export function drawSky(pen, size, light, { kind, strength }, clear) {
   if (kind === 'storm') drawBolt(pen, strength);
 }
 
-/** 앞 캔버스에 이미 그린 디오라마와 캐릭터를 시간대에 맞게 물들이고 등불을 켠다. */
-export function drawLight(pen, size, light, scene) {
+/** 앞 캔버스에 이미 그린 디오라마와 캐릭터를 시간대에 맞게 물들이고, 무대마다 등불을 켠다. */
+export function drawLight(pen, size, light, scene, spots) {
   pen.save();
   pen.globalCompositeOperation = 'source-atop';
   tint(pen, size, light);
   pen.restore();
   const { dusk = 0, night = 0 } = light;
-  if (dusk || night) drawLamps(pen, scene, Math.min(1, dusk * 0.6 + night));
+  if (!dusk && !night) return;
+  for (const { x, y, scale } of spots) {
+    pen.save();
+    pen.translate(x, y);
+    pen.scale(scale, scale);
+    drawLamps(pen, scene, Math.min(1, dusk * 0.6 + night));
+    pen.restore();
+  }
 }
 
 /** 앞 캔버스 맨 위에 그리는 날씨 */

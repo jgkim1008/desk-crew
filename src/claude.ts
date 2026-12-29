@@ -28,6 +28,8 @@ export interface ClaudeCall {
   cwd: string;
   /** 있으면 이 파일들만 고칠 수 있다. 전체 경로로 적는다 */
   editOnly?: string[];
+  /** 다른 회사의 AI가 새 파일을 자유롭게 쓸 수 있는 폴더. 전체 경로로 적는다 */
+  writeIn?: string[];
   /** cwd 밖에서 더 읽을 수 있는 폴더 */
   readAlso?: string[];
   /** 더 막을 파일 */
@@ -55,8 +57,8 @@ export interface ClaudeCall {
   builtin?: boolean;
 }
 
-/** 다른 회사의 AI에게는 읽기만 하는 일을 맡긴다. 파일을 고치는 일은 맡기지 않는다 */
-export type ReadCall = Pick<ClaudeCall, 'model' | 'effort' | 'prompt' | 'cwd' | 'readAlso' | 'denyRead' | 'rulesFile' | 'timeoutMs' | 'idleMs' | 'signal' | 'onActivity' | 'onStart'> & { schema: object };
+/** 다른 회사의 AI에게 맡기는 일. editOnly와 writeIn이 없으면 읽기만 한다 */
+export type ReadCall = Pick<ClaudeCall, 'editOnly' | 'writeIn' | 'model' | 'effort' | 'prompt' | 'cwd' | 'readAlso' | 'denyRead' | 'rulesFile' | 'timeoutMs' | 'idleMs' | 'signal' | 'onActivity' | 'onStart'> & { schema: object };
 
 export type Permission = { allow: true } | { allow: false; message: string };
 
@@ -162,7 +164,7 @@ function addUsage(result: any): Usage {
 const MESSAGES: Record<FailureReason, string> = {
   limit: 'Claude 사용 한도에 도달했습니다.',
   paused: '사용 한도에 도달했습니다.',
-  login: 'Claude 로그인이 필요합니다. 위쪽의 Jira 연결 버튼을 누르고 Claude Code 칸에서 로그인해 주세요.',
+  login: 'Claude 로그인이 필요합니다. 위쪽 메뉴의 Jira 연결을 누르고 Claude Code 칸에서 로그인해 주세요.',
   timeout: '정해진 시간을 넘겨 멈췄습니다.',
   idle: '오랫동안 응답이 없어 멈췄습니다.',
   cancelled: '사용자가 중지했습니다.',

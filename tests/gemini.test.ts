@@ -106,6 +106,8 @@ test('실패한 이유를 구분하고 키를 보여주지 않는다', async () 
     return outcome.ok ? { reason: 'ok', message: '' } : outcome;
   };
   const failed = (text: string) => `console.error(${JSON.stringify(text)}); say({ type: 'result', status: 'error', error: { message: '[API Error: An unknown error occurred.]' } }); process.exitCode = 1;`;
+  const free = await run(failed('RetryableQuotaError: You exceeded your current quota. * Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 0, model: gemini-4-neon'));
+  assert.ok(free.reason === 'other' && /무료 키라/.test(free.message), '기다려도 풀리지 않는 한도는 따로 알려준다');
   const [quota, bad, missing, unknown, words, shape, silent, none] = await Promise.all([
     run(failed('Error when talking to Gemini API TerminalQuotaError: You have exhausted your daily quota on this model.')),
     run(failed('_ApiError: {"message": "API key not valid. Please pass a valid API key."}')),

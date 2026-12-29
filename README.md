@@ -102,17 +102,17 @@ npm start
 
 ## 에이전트 설정
 
-화면의 캐릭터나 위쪽의 **에이전트 설정**을 누르면 에이전트마다 모델 버전과 노력을 고르고, CLAUDE.md를 보고 고칠 수 있습니다. 바꾼 것은 다음 단계부터 적용됩니다.
+화면의 캐릭터나 위쪽의 **에이전트 설정**을 누르면 에이전트마다 모델 버전과 노력을 고르고, 지침(AGENTS.md)을 보고 고칠 수 있습니다. 바꾼 것은 다음 단계부터 적용됩니다.
 
 - 모델의 "자동"은 설치된 Claude Code가 버전을 정합니다. 목록에 없는 모델은 `settings.json`의 `models`에 이름을 직접 적습니다.
 - 화면에서 고칠 수 있는 것은 아래 표의 `agents/` 파일 5개입니다. 나머지는 다른 작업에도 쓰이는 규칙이라 보기만 합니다.
 
 | 파일 | 읽는 에이전트 |
 |---|---|
-| `agents/common/CLAUDE.md` | 모두 |
-| `agents/analyze`, `plan`, `implement`, `review` 아래의 `CLAUDE.md` | 그 에이전트만 |
+| `agents/common/AGENTS.md` | 모두 |
+| `agents/analyze`, `plan`, `implement`, `review` 아래의 `AGENTS.md` | 그 에이전트만 |
 | `~/.claude/CLAUDE.md` | 모두 |
-| 저장소의 `CLAUDE.md`, `AGENTS.md`와 `rules`에 적은 파일 | 계획, 구현, 리뷰 |
+| 저장소의 `AGENTS.md`, `CLAUDE.md`와 `rules`에 적은 파일 | 계획, 구현, 리뷰 |
 
 검증과 커밋은 Claude가 아니라 앱이 직접 하므로 지침 파일이 없습니다.
 
@@ -136,7 +136,7 @@ npm start
 |---|---|
 | `id`, `path`, `trunk` | 이름, 폴더, 새 브랜치를 딸 기준 브랜치 (필수) |
 | `description`, `hints` | 티켓이 어느 저장소 일인지 고를 때 쓰는 설명과 단어 |
-| `rules` | 저장소의 CLAUDE.md·AGENTS.md 외에 더 읽을 규칙 파일 |
+| `rules` | 저장소의 AGENTS.md·CLAUDE.md 외에 더 읽을 규칙 파일 |
 | `prepare` | 새 작업 폴더에서 처음 한 번 실행할 명령 (네트워크 허용) |
 | `warmup` | 검증 전에 의존성을 받아 두는 명령 (네트워크 허용) |
 | `verify` | 검증 명령. 외부 네트워크와 비밀 파일이 막힌 상태로 실행 |

@@ -124,7 +124,7 @@ export function ruleFiles(folder: string, paths: string[]): string[] {
   }
   return [...directories]
     .sort((a, b) => a.length - b.length)
-    .flatMap((directory) => ['CLAUDE.md', 'AGENTS.md'].map((name) => join(directory, name)))
+    .flatMap((directory) => ['AGENTS.md', 'CLAUDE.md'].map((name) => join(directory, name)))
     .filter((file) => existsSync(file));
 }
 

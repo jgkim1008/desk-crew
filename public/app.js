@@ -1,13 +1,15 @@
 import { api, ask, h, toast } from './dom.js';
-import { mountDiorama, setCharacters, showRun } from './diorama.js';
+import { mountDiorama, setCharacters, showLineup, showRun } from './diorama.js';
 import { openAgents } from './agents.js';
 import { openCharacters } from './characters.js';
 import { openThemes, savedTheme, themeName } from './themes.js';
 import { openConnections } from './connections.js';
 import { openInstaller } from './installer.js';
+import { openLlms } from './llms.js';
 import { offerSetup } from './setup.js';
 import { answersOf, copy, forgetDetail, hintsFor, renderDetail } from './detail.js';
 import { mountCommands } from './commands.js';
+import { nameOf, openCompare } from './compare.js';
 import { examples, fill } from './examples.js';
 import { openFolders } from './folders.js';
 import { clearPast, day, drawPast, loadMore, loadPast } from './talk.js';
@@ -32,6 +34,8 @@ const state = {
   kind: '', id: '', tab: 'talks', shown: PAGE, activities: [],
   runs: new Map(), sessions: undefined, sessionError: '', tickets: [], ticketError: '',
   folders: { recent: [] }, repos: [], characters: {}, limit: undefined, demo: false, jiraReady: false,
+  /** 다음 질문을 함께 물을 AI. 다른 회사로 내용이 나가므로 질문마다 새로 고른다 */
+  compare: [], canCompare: false,
 };
 /** 보내지 않고 쓰던 글. 다른 대화를 보고 와도 남아 있다. */
 const drafts = new Map();
@@ -131,7 +135,28 @@ function pickTab(tab) {
 function drawConnection() {
   const ok = state.jiraReady && (state.demo || !state.ticketError);
   $('connections').dataset.ok = ok;
-  $('jira-state').textContent = ok ? 'Jira 연결됨' : 'Jira 연결';
+  $('jira-state').textContent = ok ? '연결됨' : '연결 안 됨';
+  // 메뉴를 열지 않아도 알 수 있게 버튼에도 표시한다.
+  $('menu-open').dataset.ok = ok;
+  $('menu-open').title = ok ? '메뉴' : '메뉴 (Jira 연결이 필요합니다)';
+  $('menu-open').setAttribute('aria-label', $('menu-open').title);
+}
+
+const FLOWS = {
+  fixed: '고정형: 모든 일을 정해진 순서대로 거칩니다.',
+  flexible: '유동형: 작은 일은 리뷰를 건너뛰고, 만든 에이전트는 필요할 때만 부릅니다.',
+};
+
+/** 다시 켜기 전의 앱은 일하는 방식을 모르므로 버튼을 숨긴다. */
+function drawFlow(flow) {
+  $('flow').hidden = !flow;
+  for (const button of $('flow').children) button.setAttribute('aria-pressed', button.value === flow);
+}
+
+async function pickFlow({ target }) {
+  if (!FLOWS[target.value] || target.getAttribute('aria-pressed') === 'true') return;
+  const saved = await act('flow', { flow: target.value }, `${FLOWS[target.value]} 다음에 쓰는 계획부터 적용됩니다.`);
+  if (saved) drawFlow(saved.flow);
 }
 
 function connectJira() {
@@ -210,7 +235,7 @@ function drawRun() {
   drawHead();
   drawAsk();
   drawCards($('jira'), run.tickets.slice(0, CARDS), (key) => show('ticket', key));
-  const drawn = renderDetail($('detail'), $('about'), run, { act, ask, repos: state.repos });
+  const drawn = renderDetail($('detail'), $('about'), run, { act, ask, repos: state.repos, demo: state.demo });
   drawLive(state.activities.at(-1));
   return drawn;
 }
@@ -274,6 +299,7 @@ async function show(kind, id = '') {
   const own = kind === 'session' && continued({ id });
   if (own) return show('run', own.id);
   if (state.kind) drafts.set(address(state.kind, state.id), $('request').value);
+  if (address(kind, id) !== address(state.kind, state.id)) state.compare = [];
   Object.assign(state, { kind, id, activities: [] });
   location.hash = address(kind, id);
   if (kind === 'run' || kind === 'session') localStorage.setItem(LAST, address(kind, id));
@@ -324,13 +350,33 @@ function drawAsk() {
   $('folder').title = fixed ?? current?.short ?? '';
   $('folder').textContent = fixed ? `${folderName(fixed)} 폴더` : current ? `${current.name} 폴더` : '작업할 폴더 고르기';
   $('ask').querySelector('[type=submit]').disabled = isBusy(run) || sending.has(talking());
-  $('request').placeholder = {
+  // 승인을 기다리는 계획에는 "다른 AI와 같이 고민"을 쓴다.
+  $('compare').hidden = !state.canCompare || run?.status === 'awaiting_approval';
+  if ($('compare').hidden) state.compare = [];
+  $('compare').setAttribute('aria-pressed', state.compare.length > 0);
+  $('compare').textContent = state.compare.length ? `AI ${state.compare.length}개에게 묻기 ×` : '여러 AI에게 묻기';
+  $('compare').title = state.compare.length ? '누르면 여러 AI에게 묻지 않습니다' : '질문 하나에 여러 AI가 따로 답하고, 그중에서 고릅니다';
+  $('request').placeholder = state.compare.length ? `${state.compare.map(nameOf).join(', ')}에게 물어볼 내용을 적으세요` : {
     new: '물어보거나 할 일을 적으세요. "/"를 적으면 명령어가 나옵니다',
     ticket: '이 티켓에 대해 물어보거나 할 일을 적으세요',
   }[state.kind] ?? (isBusy(run) ? '답을 기다리는 동안 다음에 할 말을 적어둘 수 있습니다' : '이어서 물어보거나 할 일을 적으세요. "/"를 적으면 명령어가 나옵니다');
   const hints = hintsFor(run);
   $('hints').hidden = !hints.length;
   $('hints').replaceChildren(...(hints.length ? [examples('예시', hints, fill($('request')))] : []));
+}
+
+function pickCompare() {
+  if (state.compare.length) {
+    state.compare = [];
+    return drawAsk();
+  }
+  const from = talking();
+  openCompare(state.demo, (models) => {
+    if (talking() !== from) return;
+    state.compare = models;
+    drawAsk();
+    $('request').focus();
+  });
 }
 
 function pickFolder() {
@@ -356,14 +402,16 @@ async function send(event) {
   if (isBusy(run) || sending.has(from) || $('ask').hidden) return;
   if (!run && kind !== 'session' && !current) return pickFolder();
   if (!said) return toast('할 말을 적어주세요.');
+  const compare = state.compare.length ? state.compare : undefined;
   sending.add(from);
   $('request').value = '';
   drawAsk();
-  const sent = await (run ? act(`runs/${id}/say`, { text: said, answers: answersOf(run) })
-    : act('runs', kind === 'session' ? { from: id, request: said } : { folder: current.path, request: kind === 'ticket' && !said.includes(id) && !said.startsWith('/') ? `${id} ${said}` : said }));
+  const sent = await (run ? act(`runs/${id}/say`, { text: said, answers: answersOf(run), compare })
+    : act('runs', kind === 'session' ? { from: id, request: said, compare } : { folder: current.path, compare, request: kind === 'ticket' && !said.includes(id) && !said.startsWith('/') ? `${id} ${said}` : said }));
   if (sent && !run && !state.runs.has(sent.id)) await loadState().catch(() => {});
   sending.delete(from);
   const here = talking() === from;
+  if (sent && here) state.compare = [];
   if (!sent) {
     // 보내지 못한 글은 그 사이 더 쓴 글 앞에 되살린다.
     const at = address(kind, id);
@@ -427,9 +475,11 @@ async function reload() {
 async function loadState() {
   const data = await api('state');
   state.runs = new Map(data.runs.map((run) => [run.id, run]));
-  Object.assign(state, { folders: data.folders, repos: data.repos, characters: data.characters, limit: data.limit, demo: data.demo, jiraReady: data.jiraReady });
+  Object.assign(state, { folders: data.folders, repos: data.repos, characters: data.characters, limit: data.limit, demo: data.demo, jiraReady: data.jiraReady, canCompare: data.compare === true });
   $('demo').hidden = !data.demo;
+  drawFlow(data.flow);
   setCharacters(state.characters);
+  showLineup(data.lineup);
   drawConnection();
   drawList();
   drawLimits();
@@ -492,19 +542,29 @@ function connect() {
     list.append(activityRow(activity));
     if (atBottom) list.scrollTop = list.scrollHeight;
   });
+  events.addEventListener('lineup', (event) => showLineup(JSON.parse(event.data)));
   events.addEventListener('limit', (event) => {
     state.limit = JSON.parse(event.data);
     drawLimits();
   });
 }
 
-const nameTheme = (id) => { $('theme').textContent = `테마: ${themeName(id)}`; };
+const nameTheme = (id) => { $('theme-name').textContent = themeName(id); };
 mountDiorama($('stage'), savedTheme(), (id) => openAgents(id, state.demo));
 nameTheme(savedTheme());
+$('menu').addEventListener('beforetoggle', () => {
+  const { bottom, right } = $('menu-open').getBoundingClientRect();
+  $('menu').style.top = `${bottom + 6}px`;
+  $('menu').style.right = `${document.documentElement.clientWidth - right}px`;
+});
+// 고른 창이 열리기 전에 닫아야, 그 창을 닫았을 때 메뉴 버튼으로 돌아온다. 일하는 방식은 창이 없으므로 닫지 않는다.
+$('menu').addEventListener('click', ({ target }) => { if (target.closest('#menu > button')) $('menu').hidePopover(); }, true);
 $('theme').addEventListener('click', () => openThemes(nameTheme));
+$('flow').addEventListener('click', pickFlow);
 $('agents').addEventListener('click', () => openAgents('analyze', state.demo));
 $('connections').addEventListener('click', connectJira);
 $('installer').addEventListener('click', openInstaller);
+$('llms').addEventListener('click', openLlms);
 $('new').addEventListener('click', () => {
   newTalks += 1;
   show('new');
@@ -514,6 +574,7 @@ $('tab-talks').addEventListener('click', () => pickTab('talks'));
 $('tab-tickets').addEventListener('click', () => pickTab('tickets'));
 $('fold').addEventListener('click', () => fold(document.querySelector('main').dataset.fold !== 'true'));
 $('folder').addEventListener('click', pickFolder);
+$('compare').addEventListener('click', pickCompare);
 $('ask').addEventListener('submit', send);
 const commandKey = mountCommands($('request'), $('commands'), {
   where: () => {
